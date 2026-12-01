@@ -165,6 +165,9 @@ with app.app_context():
         def is_credit(self):
             return True
 
+        def is_debt(self):
+            return self.is_credit()
+
     class _R:
         def __init__(self, i, n):
             self.id, self.name = i, n

@@ -2448,6 +2448,11 @@ class PlaidAccount(db.Model):
     def is_credit(self):
         return (self.type or '') == 'credit'
 
+    def is_debt(self):
+        """Money owed: a card or a loan. A Plaid mortgage is type 'loan', not 'credit', so
+        is_credit alone offered it a pool of bank accounts to link to and no debts at all."""
+        return (self.type or '') in ('credit', 'loan')
+
     def is_investment(self):
         return (self.type or '') in ('investment', 'brokerage')
 
@@ -2465,6 +2470,7 @@ class PlaidAccount(db.Model):
             'linked_debt_id': self.linked_debt_id,
             'linked_portfolio_id': self.linked_portfolio_id,
             'is_credit': self.is_credit(),
+            'is_debt': self.is_debt(),
             'is_investment': self.is_investment(),
             'last_refreshed_at': self.last_refreshed_at.isoformat() if self.last_refreshed_at else None,
         }

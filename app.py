@@ -3809,8 +3809,11 @@ def plaid_accounts():
         if not (pa.linked_debt_id or pa.linked_account_id or pa.linked_portfolio_id):
             sid, score = _suggest_link(pa, debts, accounts)
             d['suggested_link_id'] = sid
-            d['suggested_link_kind'] = 'debt' if pa.is_credit() else 'account'
+            d['suggested_link_kind'] = 'debt' if pa.is_debt() else 'account'
             d['suggested_confidence'] = score
+            # Whether "add it as a new record" can be offered. Not for an investment
+            # account: its record is a portfolio of holdings, which one balance cannot start.
+            d['can_start_record'] = _new_record_kind(pa) is not None
         # The book this account's new transactions are filed to, and the record it lives
         # on. That record is the only place it can be set, and the debt and account forms
         # are not where anyone looks for "where do my Amex charges go".
@@ -3874,6 +3877,21 @@ def plaid_link_account(aid):
     kind = (d.get('kind') or '').lower()
     rid = d.get('id')
 
+    # "Add it as a new record": for an account the sync left unlinked because something
+    # hand-entered MIGHT already be it, once the person has said nothing is.
+    if kind == 'new':
+        if pa.linked_debt_id or pa.linked_account_id or pa.linked_portfolio_id:
+            return jsonify({'error': 'This account is already linked. Unlink it first.'}), 409
+        if _new_record_kind(pa) is None:
+            return jsonify({'error': 'An investment account is tracked as a portfolio. '
+                                     'Link it to one instead.'}), 400
+        item = PlaidItem.query.filter_by(id=pa.item_id, user_id=uid).first()
+        made = _start_record_for(pa, item.institution_name if item else None)
+        moved = _attribute_linked_transactions(uid, only_account=pa.id)
+        db.session.commit()
+        return jsonify({'success': True, 'account': pa.to_dict(), 'created': made,
+                        'transactions_attributed': moved})
+
     if kind in ('', 'none') or rid in (None, ''):
         pa.linked_debt_id = pa.linked_account_id = pa.linked_portfolio_id = None
         moved = _attribute_linked_transactions(uid, only_account=pa.id)
@@ -3901,8 +3919,8 @@ def plaid_link_account(aid):
         pa.linked_portfolio_id = rid
         pa.linked_account_id = pa.linked_debt_id = None
     else:
-        return jsonify({'error': "kind must be 'debt', 'account', 'portfolio', or empty "
-                                 "to unlink"}), 400
+        return jsonify({'error': "kind must be 'debt', 'account', 'portfolio', 'new', or "
+                                 "empty to unlink"}), 400
 
     _apply_plaid_balance(pa)
     # The transactions from this account follow the link, including when it is cleared.
@@ -3944,17 +3962,18 @@ def plaid_refresh_accounts():
     """
     import plaid_client as pc
     uid = _get_current_user_id()
-    seen, errors = 0, []
+    seen, errors, started = 0, [], []
     for item in PlaidItem.query.filter_by(user_id=uid).all():
         try:
-            seen += _sync_plaid_accounts(item)
+            seen += _sync_plaid_accounts(item, created=started)
         except pc.PlaidError as e:
             _record_item_error(item, e)
             errors.append({'institution': item.institution_name, 'error': str(e)})
         except Exception as e:
             errors.append({'institution': item.institution_name, 'error': str(e)})
     db.session.commit()
-    return jsonify({'success': not errors, 'accounts_refreshed': seen, 'errors': errors})
+    return jsonify({'success': not errors, 'accounts_refreshed': seen, 'errors': errors,
+                    'records_started': started})
 
 
 def _classify_deposit(txn, account_type):
@@ -4193,12 +4212,17 @@ def _arrival_book(user_id, txn, acct_books):
     return acct_books.get(txn.get('account_id'))
 
 
-def _sync_plaid_accounts(item, client=None, token=None):
+def _sync_plaid_accounts(item, client=None, token=None, track_new=True, created=None):
     """Fetch the accounts inside a connected institution and upsert them.
 
     /accounts/get was already on the client and had never been called, so a connection knew
     its institution and nothing about what was in it. Balances come back on the same call,
     which is what makes a linked record self-updating instead of a figure typed in once.
+
+    An account seen for the FIRST time is given a record of its own when nothing could
+    already be it (_track_new_plaid_account); anything started is appended to `created`.
+    `track_new=False` is for adoption, which syncs the replacement's accounts and only THEN
+    carries the old links across -- starting records in between would duplicate every one.
     """
     import plaid_client as pc
     client = client or _plaid()
@@ -4209,7 +4233,8 @@ def _sync_plaid_accounts(item, client=None, token=None):
         if not aid:
             continue
         row = PlaidAccount.query.filter_by(user_id=item.user_id, account_id=aid).first()
-        if row is None:
+        is_new = row is None
+        if is_new:
             row = PlaidAccount(user_id=item.user_id, item_id=item.id, account_id=aid)
             db.session.add(row)
         bal = acct.get('balances') or {}
@@ -4225,6 +4250,11 @@ def _sync_plaid_accounts(item, client=None, token=None):
         row.currency = (bal.get('iso_currency_code') or None)
         row.last_refreshed_at = datetime.utcnow()
         _apply_plaid_balance(row)
+        if is_new and track_new:
+            db.session.flush()
+            made = _track_new_plaid_account(row, item.institution_name)
+            if made and created is not None:
+                created.append(made)
         seen += 1
     return seen
 
@@ -4345,7 +4375,7 @@ def _suggest_link(pa, debts, accounts):
     def norm(x):
         return ''.join(ch for ch in (x or '').lower() if ch.isalnum())
 
-    pool = debts if pa.is_credit() else accounts
+    pool = debts if pa.is_debt() else accounts
     if not pool:
         return None, 0
 
@@ -4383,6 +4413,184 @@ def _suggest_link(pa, debts, accounts):
     if len(tied) != 1:
         return None, 0
     return tied[0].id, top
+
+
+# Plaid loan subtypes -> Debt.type. Anything unlisted is 'other': a wrong type (a car loan
+# filed as a mortgage) misleads the payoff and secured-debt math, and 'other' does not.
+_PLAID_LOAN_TYPES = {'mortgage': 'mortgage', 'home equity': 'home_equity', 'auto': 'auto',
+                     'student': 'student', 'consumer': 'personal', 'personal': 'personal'}
+_SECURED_DEBT_TYPES = ('mortgage', 'home_equity', 'heloc', 'auto')
+# Plaid depository subtypes -> FinanceAccount.type.
+_PLAID_CASH_TYPES = {'checking': 'checking', 'savings': 'savings', 'money market': 'savings',
+                     'cd': 'savings', 'cash management': 'savings', 'hsa': 'savings'}
+
+
+def _new_record_kind(pa):
+    """'debt' or 'account' -- the record a bank account would feed -- or None.
+
+    None for an investment account on purpose: its record is a portfolio of holdings, and a
+    single balance cannot start one. Those are linked by hand, as before.
+    """
+    if pa.is_debt():
+        return 'debt'
+    if (pa.type or '') == 'depository':
+        return 'account'
+    return None
+
+
+def _same_institution(a, b):
+    """'Citibank' and 'Citibank Online' are one bank; 'Paypal' and 'Synchrony' are not."""
+    def norm(x):
+        return ''.join(ch for ch in (x or '').lower() if ch.isalnum())
+    a, b = norm(a), norm(b)
+    return bool(a and b and (a in b or b in a))
+
+
+def _record_of(pa):
+    if pa.linked_debt_id:
+        return Debt.query.filter_by(id=pa.linked_debt_id, user_id=pa.user_id).first()
+    if pa.linked_account_id:
+        return FinanceAccount.query.filter_by(id=pa.linked_account_id, user_id=pa.user_id).first()
+    return None
+
+
+def _plausible_existing_record(pa, institution):
+    """A record that may already BE this account, or None.
+
+    This is why bank accounts were never turned into records automatically: people type
+    their cards in before connecting the bank, and a second record for the same card counts
+    its balance twice. _suggest_link catches a record whose NAME matches; this catches the
+    one whose name gives no clue -- "Home Depot Card" for Citi's "The Home Depot Credit
+    Card" -- by asking whether anything rules it out.
+
+    Only hard evidence rules a record out: a different credit limit (two cards with
+    different limits are two cards) or a lender naming a different institution. Lacking
+    either, it might be this account, and one click to add a record costs far less than a
+    duplicate quietly inflating the debt total.
+
+    Two more cases, from siblings in the same connection:
+      - one with the same name already linked is a reissued card or a re-reported account;
+      - for cash, one of the same subtype already linked is the SoFi Vaults case, where
+        separate bank accounts are one pot and roll up into a single record.
+    """
+    uid = pa.user_id
+    kind = _new_record_kind(pa)
+    siblings = PlaidAccount.query.filter(PlaidAccount.user_id == uid,
+                                         PlaidAccount.item_id == pa.item_id,
+                                         PlaidAccount.id != pa.id).all()
+    me = {(pa.official_name or '').lower(), (pa.name or '').lower()} - {''}
+    for s in siblings:
+        rec = _record_of(s)
+        if rec is None:
+            continue
+        if me & ({(s.official_name or '').lower(), (s.name or '').lower()} - {''}):
+            return rec
+        if kind == 'account' and isinstance(rec, FinanceAccount) and \
+                (s.subtype or '').lower() == (pa.subtype or '').lower():
+            return rec
+
+    every = PlaidAccount.query.filter_by(user_id=uid).all()
+    if kind == 'debt':
+        taken = {x.linked_debt_id for x in every if x.linked_debt_id}
+        for d in Debt.query.filter_by(user_id=uid).all():
+            if d.id in taken or pa.is_credit() != ((d.type or '') == 'credit_card'):
+                continue
+            if pa.credit_limit is not None and d.credit_limit:
+                if abs(float(d.credit_limit) - float(pa.credit_limit)) > 1:
+                    continue
+                return d            # the same limit is the strongest clue there is
+            if d.lender and institution and not _same_institution(d.lender, institution):
+                continue
+            return d
+    elif kind == 'account':
+        taken = {x.linked_account_id for x in every if x.linked_account_id}
+        # A FinanceAccount records no bank, so any unlinked cash account might be this one.
+        for a in FinanceAccount.query.filter_by(user_id=uid).all():
+            if a.id not in taken and (a.type or '') in ('checking', 'savings', 'cash'):
+                return a
+    return None
+
+
+def _book_from_siblings(pa):
+    """The book this connection's other records are in, when they agree on one.
+
+    A new Citi card on a login whose other Citi card is in the household book belongs there
+    too, far more often than not. Disagreement, or nothing linked yet, leaves it unfiled --
+    which is honest, since nobody has said.
+    """
+    books = set()
+    for s in PlaidAccount.query.filter(PlaidAccount.user_id == pa.user_id,
+                                       PlaidAccount.item_id == pa.item_id,
+                                       PlaidAccount.id != pa.id).all():
+        rec = _record_of(s)
+        if rec is not None:
+            books.add(rec.entity_id)
+    return books.pop() if len(books) == 1 else None
+
+
+def _start_record_for(pa, institution=None):
+    """Create the Debt or FinanceAccount this bank account feeds, link it, and fill it in.
+
+    The figures come from the bank exactly as a hand link would set them -- balance, and
+    for a card the limit -- through _apply_plaid_balance. The APR is not in the account data
+    and starts at 0 with no as-of date, which marks it as never stated; the issuer's own
+    rate arrives on the same sync where liabilities is enabled (_sync_plaid_liabilities).
+    """
+    kind = _new_record_kind(pa)
+    if kind is None:
+        return None
+    base = re.sub(u'[®™℠]', '', pa.official_name or pa.name or 'Account')
+    base = ' '.join(base.split()) or 'Account'
+    # The last four is the only thing that tells two cards from one issuer apart, and it
+    # also lets _suggest_link find this record again should the link ever be cleared.
+    name = ('%s ...%s' % (base, pa.mask) if pa.mask and pa.mask not in base else base)[:120]
+    note = ('Added automatically on %s, when %s first reported this account.'
+            % (date.today().isoformat(), institution or 'the bank connection'))
+    book = _book_from_siblings(pa)
+    if kind == 'debt':
+        dtype = ('credit_card' if pa.is_credit()
+                 else _PLAID_LOAN_TYPES.get((pa.subtype or '').lower(), 'other'))
+        rec = Debt(user_id=pa.user_id, entity_id=book, name=name, type=dtype,
+                   lender=(institution or None), balance=0, apr=0, min_payment=0,
+                   secured=dtype in _SECURED_DEBT_TYPES, notes=note)
+        db.session.add(rec)
+        db.session.flush()
+        pa.linked_debt_id, pa.linked_account_id, pa.linked_portfolio_id = rec.id, None, None
+    else:
+        rec = FinanceAccount(user_id=pa.user_id, entity_id=book, name=name,
+                             type=_PLAID_CASH_TYPES.get((pa.subtype or '').lower(), 'cash'),
+                             balance=0, notes=note)
+        db.session.add(rec)
+        db.session.flush()
+        pa.linked_account_id, pa.linked_debt_id, pa.linked_portfolio_id = rec.id, None, None
+    _apply_plaid_balance(pa)
+    logger.info('plaid: started %s %s (%s) for new account %s', kind, rec.id, rec.name,
+                pa.display_name())
+    return {'kind': kind, 'id': rec.id, 'name': rec.name, 'account': pa.display_name()}
+
+
+def _track_new_plaid_account(pa, institution=None):
+    """Give an account the bank has just reported for the first time a record of its own.
+
+    Before this, a new card arrived as a row in "Accounts in these connections" and went no
+    further: no debt, no utilization, no payoff, until someone noticed and typed the same
+    card in a second time. A new account with nothing that could already be it is now
+    started automatically. Anything that MIGHT already exist -- a matching name, a
+    hand-entered card nothing rules out -- is left unlinked with its suggestion, because
+    linking or duplicating on a guess is how a real balance gets overwritten or doubled.
+    """
+    if pa.linked_debt_id or pa.linked_account_id or pa.linked_portfolio_id:
+        return None
+    if _new_record_kind(pa) is None:
+        return None
+    uid = pa.user_id
+    sid, _ = _suggest_link(pa, Debt.query.filter_by(user_id=uid).all(),
+                           FinanceAccount.query.filter_by(user_id=uid).all())
+    if sid:
+        return None
+    if _plausible_existing_record(pa, institution) is not None:
+        return None
+    return _start_record_for(pa, institution)
 
 
 # The most rows one request may touch. Enrich is the only Plaid call billed per
@@ -4597,7 +4805,9 @@ def _adopt_plaid_item(new_item, old_item, client=None, token=None):
               'accounts_matched': 0, 'links_carried': 0, 'rows_remapped': 0,
               'deposits_remapped': 0, 'unmatched': [], 'ambiguous': []}
     try:
-        _sync_plaid_accounts(new_item, client=client, token=token)
+        # track_new=False: the links are carried over below, so starting fresh records for
+        # these accounts first would duplicate every one of them.
+        _sync_plaid_accounts(new_item, client=client, token=token, track_new=False)
     except Exception as e:                          # noqa: BLE001
         logger.warning('plaid adopt: account fetch failed for item %s: %s', new_item.id, e)
         report['error'] = 'could not read the new connection\'s accounts'
@@ -4969,9 +5179,11 @@ def _plaid_sync_item(item, client=None, backfill=False):
     token = pc.decrypt_token(item.access_token_enc)
     added = updated = removed = skipped = 0
     # Accounts first: the transactions below reference them, and a balance refresh is worth
-    # having even if the transaction sync later fails.
+    # having even if the transaction sync later fails. A record started for a new account
+    # here is also what the rows below are filed against.
+    started = []
     try:
-        accounts_seen = _sync_plaid_accounts(item, client=client, token=token)
+        accounts_seen = _sync_plaid_accounts(item, client=client, token=token, created=started)
     except Exception as e:
         logger.warning('plaid: account fetch failed for item %s: %s', item.id, e)
         accounts_seen = 0
@@ -5151,6 +5363,8 @@ def _plaid_sync_item(item, client=None, backfill=False):
     db.session.commit()
     out = {'accounts': accounts_seen, 'added': added, 'updated': updated,
            'removed': removed, 'skipped_income': skipped}
+    if started:
+        out['records_started'] = started
     if already_held:
         # History the ledger already had under the replaced connection's ids. Reported
         # so a sync that says '3 new' after a relink is explicable, not alarming.
