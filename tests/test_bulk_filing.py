@@ -37,6 +37,14 @@ from models import db, Entity, SpendTransaction, PlaidDeposit
 
 UID = 1
 TODAY = date.today()
+# The ledger is asked for one calendar month, so the rows it is meant to find must all sit
+# inside one. They were dated "1-4 days ago" and the query asked for this month, which on
+# the 1st-4th put all four in last month: the suite failed for the first days of every
+# month (first caught 2026-12-01, "found 1" -- only the deposit). The 15th of last month is
+# always past and always has four days before it in the same month.
+_first = TODAY.replace(day=1)
+BASE = (_first - timedelta(days=1)).replace(day=15)
+MONTH = BASE.strftime('%Y-%m')
 
 
 def cli():
@@ -70,21 +78,21 @@ with A.app.app_context():
     check('a filling station still is transportation',
           A._guess_spend_category('Sunoco') == 'transportation')
 
-    filed = SpendTransaction(user_id=UID, posted_at=TODAY - timedelta(days=2),
+    filed = SpendTransaction(user_id=UID, posted_at=BASE - timedelta(days=2),
                              description='Feed', merchant='Tractor Supply',
                              category='farm_feed', amount=120.00, entity_id=farm.id)
-    unfiled = [SpendTransaction(user_id=UID, posted_at=TODAY - timedelta(days=i),
+    unfiled = [SpendTransaction(user_id=UID, posted_at=BASE - timedelta(days=i),
                                 description='Fuel', merchant='Costco',
                                 category='other', amount=60.00 + i)
                for i in range(1, 5)]
-    dep = PlaidDeposit(user_id=UID, external_id='plaid:x1', posted_at=TODAY,
+    dep = PlaidDeposit(user_id=UID, external_id='plaid:x1', posted_at=BASE,
                        description='Egg money', merchant='Cash', amount=75.00, kind='income')
     db.session.add_all([filed] + unfiled + [dep])
     db.session.commit()
 
     print('\n--- unfiled rows are findable, with or without a default ---')
     def not_filed():
-        r = cli().get('/api/finance/ledger?month=%s&book=none' % TODAY.strftime('%Y-%m'))
+        r = cli().get('/api/finance/ledger?month=%s&book=none' % MONTH)
         return r.get_json()['rows']
 
     check('found before a default exists', len(not_filed()) == 5, len(not_filed()))
