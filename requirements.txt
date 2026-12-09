@@ -18,6 +18,16 @@
 # omitted a Vary: Cookie header. The Security Scan workflow had been failing on these for
 # weeks; it was right.
 #
+# December 2026, the same again: the scan had failed every Monday since at least Nov 16.
+# pillow 12.3.0 had 42 advisories (heap overflows in the JPEG, TIFF and FlashPix decoders
+# among them) with every fix in 13.0.0 and none backported, so the <13 cap was holding the
+# hole open. Nothing here imports PIL; matplotlib writes every chart PNG through it, which is
+# what the test run against 13.0.0 exercised before this moved.
+#
+# gunicorn now lives here. It was pinned to 21.2.0 inside the Dockerfile, which pip-audit
+# never reads, so two HIGH request-smuggling CVEs (CVE-2024-1135, CVE-2024-6827) shipped for
+# as long as the pin existed and only Trivy, scanning the finished image, ever saw them.
+#
 # python-jose was REMOVED rather than bumped. It carried a CRITICAL advisory
 # (GHSA-3qf3-8w2g-rqmx, algorithm-confusion guard bypassed by DER-encoded public keys) with
 # no fixed version published, and nothing in this codebase imports it -- authlib brings
@@ -39,7 +49,7 @@ pandas>=2.1.4,<3
 # from several directions. The pin goes back until that audit is actually done.
 numpy>=1.26.2,<2
 plotly>=5.18.0,<7
-pillow>=12.3.0,<13          # <12.3: 32 advisories incl. arbitrary code execution
+pillow>=13.0.0,<14          # <13: 42 advisories incl. heap overflows in image decoders
 ollama>=0.1.6,<1
 anthropic>=0.40.0,<1
 google-genai>=1.0.0,<2
@@ -64,6 +74,10 @@ requests>=2.33.0,<3         # <2.33: .netrc credential leak, verify=False bypass
 SQLAlchemy>=2.0.0,<2.1
 Flask-SQLAlchemy>=3.0.0,<4
 psycopg2-binary>=2.9.0,<3
+# The production server. 23 is the floor that clears both request-smuggling CVEs and the
+# line that stayed current from 2024-08 to 2026-01; 24 through 27 all landed in 2026 and
+# should arrive deliberately, the same as any other major.
+gunicorn>=23.0.0,<24
 Flask-Login>=0.6.3,<0.7
 authlib>=1.2.0,<2
 cryptography>=45.0.0          # intentionally unbounded: see the note above

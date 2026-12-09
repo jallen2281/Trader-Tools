@@ -14,19 +14,30 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Copy requirements first for better caching
 COPY requirements.txt .
 
-# Install Python dependencies including gunicorn
-RUN pip install --no-cache-dir --user -r requirements.txt && \
-    pip install --no-cache-dir --user gunicorn==21.2.0
+# Install Python dependencies. gunicorn is in requirements.txt now: pinned here (21.2.0) it
+# was invisible to pip-audit and shipped two HIGH request-smuggling CVEs for months.
+RUN pip install --no-cache-dir --upgrade "pip>=26.2" && \
+    pip install --no-cache-dir --user -r requirements.txt
 
 # Production stage
 FROM python:3.11-slim
 
-# Install runtime dependencies (including PostgreSQL client libs and pg_dump)
-RUN apt-get update && apt-get install -y --no-install-recommends \
+# Install runtime dependencies (including PostgreSQL client libs and pg_dump).
+# `upgrade` first: Debian ships security fixes (OpenSSL and zstd, Dec 2026) before the
+# python:3.11-slim tag is rebuilt on top of them, and Trivy fails the scan on any HIGH that
+# has a fix available. Note the build caches this layer, so later fixes arrive when the base
+# image digest changes or this line does -- not on every build.
+RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends \
     curl \
     libpq5 \
     postgresql-client \
     && rm -rf /var/lib/apt/lists/*
+
+# The base image's own pip (24.0) and setuptools (79.0.1, which vendors old copies of wheel
+# and jaraco.context) are never used at runtime but are in the image, and every scan reports
+# them. Upgraded rather than removed: `kubectl exec ... python -m pip list` is how the
+# running image gets inspected, and pytz still reaches for pkg_resources as a fallback.
+RUN pip install --no-cache-dir --root-user-action=ignore --upgrade "pip>=26.2" "setuptools>=84.1.0"
 
 # Set working directory
 WORKDIR /app
