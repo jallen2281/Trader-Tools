@@ -18,6 +18,7 @@ on:
       - 'requirements.txt'
       - 'Dockerfile'
       - '.github/workflows/security-scan.yml'
+      - '.trivyignore.yaml'
   pull_request:
     branches: [ master, main ]
   schedule:
@@ -93,6 +94,7 @@ jobs:
           severity: HIGH,CRITICAL
           ignore-unfixed: true          # no action is possible on an unfixed CVE
           exit-code: '0'                # report, then decide below
+          trivyignores: .trivyignore.yaml   # hand-checked false positives, each scoped and dated
 
       - name: Upload results to the Security tab
         uses: github/codeql-action/upload-sarif@v3
@@ -109,3 +111,4 @@ jobs:
           severity: HIGH,CRITICAL
           ignore-unfixed: true
           exit-code: '1'
+          trivyignores: .trivyignore.yaml

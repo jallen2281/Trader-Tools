@@ -36,7 +36,9 @@ RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-reco
 # The base image's own pip (24.0) and setuptools (79.0.1, which vendors old copies of wheel
 # and jaraco.context) are never used at runtime but are in the image, and every scan reports
 # them. Upgraded rather than removed: `kubectl exec ... python -m pip list` is how the
-# running image gets inspected, and pytz still reaches for pkg_resources as a fallback.
+# running image gets inspected. setuptools 84 no longer ships pkg_resources at all; nothing
+# here needs it (pytz tries importlib.resources first), checked in the running pod 2026-12-09.
+# pip 26.3 lists its vendored setuptools 70.3.0 in an SBOM that Trivy reads: see .trivyignore.yaml.
 RUN pip install --no-cache-dir --root-user-action=ignore --upgrade "pip>=26.2" "setuptools>=84.1.0"
 
 # Set working directory

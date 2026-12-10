@@ -1,0 +1,31 @@
+# Trivy findings that have been checked by hand and do not apply. Every entry is scoped to
+# one exact package version and carries an expiry date, so a real occurrence elsewhere still
+# fails the scan and an accepted one is looked at again rather than forgotten.
+#
+# Read by both Trivy steps in .github/workflows/security-scan.yml (`trivyignores:`). The
+# action accepts exactly one YAML ignore file.
+
+vulnerabilities:
+  # pip 26.3 started shipping an SBOM (pip/_vendor/bom.cdx.json) that lists the setuptools
+  # release its vendored pkg_resources was copied from. Trivy reads that SBOM and reports
+  # setuptools 70.3.0 -- but pip carries only pkg_resources/__init__.py from it, and none of
+  # these three live there:
+  #   CVE-2025-47273       path traversal in setuptools.package_index.PackageIndex
+  #   CVE-2026-59890       MANIFEST.in exclusion bypass when building an sdist
+  #   GHSA-xmj3-9gf7-h52w  namespace_packages.txt path escape in setuptools.wheel, Windows only
+  # The image's real setuptools is upgraded to >=84.1.0 in the Dockerfile, which clears all
+  # three, and it is matched by its own version, not by this entry.
+  # Checked 2026-12-09. When this expires, see whether pip still vendors 70.3.0
+  # (pip/_vendor/vendor.txt) before renewing it.
+  - id: CVE-2025-47273
+    purls: ["pkg:pypi/setuptools@70.3.0"]
+    expired_at: 2027-03-31
+    statement: pip's vendored pkg_resources only; PackageIndex is not present
+  - id: CVE-2026-59890
+    purls: ["pkg:pypi/setuptools@70.3.0"]
+    expired_at: 2027-03-31
+    statement: pip's vendored pkg_resources only; sdist building is not present
+  - id: GHSA-xmj3-9gf7-h52w
+    purls: ["pkg:pypi/setuptools@70.3.0"]
+    expired_at: 2027-03-31
+    statement: pip's vendored pkg_resources only; wheel installation is not present, and the image is Linux
