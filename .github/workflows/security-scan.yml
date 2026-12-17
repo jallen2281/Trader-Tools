@@ -76,6 +76,11 @@ jobs:
 
       # Built locally rather than pulled: this must scan the image this commit produces,
       # not whatever :latest happens to be in the registry.
+      # Same daily key as the GHCR build, so the scan sees today's Debian packages.
+      - name: Daily apt refresh key
+        id: apt
+        run: echo "refresh=$(date -u +%F)" >> "$GITHUB_OUTPUT"
+
       - name: Build image for scanning
         uses: docker/build-push-action@v7
         with:
@@ -83,6 +88,8 @@ jobs:
           push: false
           load: true
           tags: trader-tools:scan
+          build-args: |
+            APT_REFRESH=${{ steps.apt.outputs.refresh }}
           cache-from: type=gha
 
       - name: Scan with Trivy

@@ -25,8 +25,10 @@ FROM python:3.11-slim
 # Install runtime dependencies (including PostgreSQL client libs and pg_dump).
 # `upgrade` first: Debian ships security fixes (OpenSSL and zstd, Dec 2026) before the
 # python:3.11-slim tag is rebuilt on top of them, and Trivy fails the scan on any HIGH that
-# has a fix available. Note the build caches this layer, so later fixes arrive when the base
-# image digest changes or this line does -- not on every build.
+# has a fix available. The build caches this layer, so CI passes APT_REFRESH=<UTC date>:
+# a new value misses the cache and the upgrade re-runs at most once a day. Without it a fix
+# arrived only when the base image digest changed (shadow DSA-6714-1 sat unapplied, Dec 2026).
+ARG APT_REFRESH=unset
 RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends \
     curl \
     libpq5 \
