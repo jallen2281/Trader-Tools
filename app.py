@@ -11,7 +11,7 @@ if sys.stderr.encoding != 'utf-8':
 from flask import Flask, render_template, request, jsonify, redirect, url_for, session, Response
 from flask_login import login_required, current_user, logout_user
 from functools import wraps
-from data_fetcher import FinancialDataFetcher, normalize_crypto_symbol
+from data_fetcher import FinancialDataFetcher, normalize_crypto_symbol, NONQUOTABLE_SYMBOLS
 from chart_generator import ChartGenerator
 from pattern_recognizer import PatternRecognizer
 from llm_analyzer import LLMAnalyzer
@@ -800,13 +800,48 @@ def _opt_float(v):
         return None
 
 
+def _apply_promo_fields(x, d):
+    """Set promo_ends_on / apr_after_promo from a request body. Returns an error string or None.
+
+    Only keys present in the body are touched, and blank clears. An unreadable date is an
+    error rather than a silent clear: dropping the end date would quietly turn a 21-month
+    promotion back into a permanent 0%, which is the exact mistake these fields exist to stop.
+    """
+    if 'promo_ends_on' in d:
+        raw = (d.get('promo_ends_on') or '').strip()
+        when = _parse_csv_date(raw) if raw else None
+        if raw and not when:
+            return 'promo_ends_on is not a date'
+        x.promo_ends_on = when
+    if 'apr_after_promo' in d:
+        v = _opt_float(d.get('apr_after_promo'))
+        if v is not None and not 0 <= v < 100:
+            return 'apr_after_promo must be a percentage'
+        x.apr_after_promo = v
+    return None
+
+
+def _promo_note(d):
+    """' until 2028-09-16, then 28.24%' for a debt dict on a promo, else ''. A 0% rate read
+    to a model without its end date invites exactly the advice the promo fields prevent."""
+    if not d.get('promo_active'):
+        return ''
+    return ' until %s, then %s%%' % (d.get('promo_ends_on'), d.get('apr_after_promo'))
+
+
+def _by_current_rate(rows):
+    """Highest rate charged today first. Not ORDER BY apr: a promo that has ended still has
+    0 in that column, and would sort to the bottom of the list it should now top."""
+    return sorted(rows, key=lambda x: -x.current_apr())
+
+
 @app.route('/api/finance/debts', methods=['GET'])
 @require_api_auth
 def finance_list_debts():
     uid = _get_current_user_id()
     if not uid:
         return jsonify({'error': 'Authentication required'}), 401
-    rows = Debt.query.filter(_visible(Debt, uid)).order_by(Debt.apr.desc()).all()
+    rows = _by_current_rate(Debt.query.filter(_visible(Debt, uid)).all())
     return jsonify({'debts': [x.to_dict() for x in rows]})
 
 
@@ -835,6 +870,9 @@ def finance_create_debt():
     # the caller says otherwise. Stamped even when the APR is 0, because "0% as of today"
     # is a real promotional rate with an expiry, not an absent value.
     x.apr_as_of = _parse_csv_date((d.get('apr_as_of') or '').strip()) or date.today()
+    err = _apply_promo_fields(x, d)
+    if err:
+        return jsonify({'error': err}), 400
     db.session.add(x)
     db.session.commit()
     return jsonify(x.to_dict()), 201
@@ -888,6 +926,10 @@ def finance_modify_debt(did):
         x.credit_limit = _opt_float(d.get('credit_limit'))
     if 'fee_lines' in d:
         x.fee_lines = _clean_fee_lines(d.get('fee_lines'))
+    err = _apply_promo_fields(x, d)
+    if err:
+        db.session.rollback()
+        return jsonify({'error': err}), 400
     db.session.commit()
     return jsonify(x.to_dict())
 
@@ -3503,7 +3545,7 @@ def _split_payment(debt, amount):
     feed is a guess, and quietly inflating a debt is the worse failure.
     """
     bal = float(debt.balance or 0)
-    rate = float(debt.apr or 0) / 100.0 / 12.0
+    rate = debt.current_apr() / 100.0 / 12.0
     interest = round(bal * rate, 2) if rate > 0 else 0.0
     escrow = round(float(getattr(debt, 'escrow_monthly', 0) or 0), 2)
     principal = round(max(0.0, amount - interest - escrow), 2)
@@ -6737,6 +6779,14 @@ def _debt_plan(user_id, extra_monthly=None, start=None):
         # makes it compound, which it does not — the overstatement is pennies on a fee this
         # size, and it errs toward clearing fee-bearing debt sooner, which is the right bias.
         row['apr'] = row.get('effective_apr', row.get('apr'))
+        # The after-promo rate carries the same fee premium, so the switch at the end
+        # date moves the rate and nothing else. A promo already over is not passed on:
+        # current_apr has switched to the after-rate, and there is nothing left to switch.
+        if row.get('promo_active'):
+            row['apr_after_promo'] = round(
+                row['apr_after_promo'] + (row['apr'] - d.current_apr()), 3)
+        elif row.get('promo_ends_on') and row.get('apr_after_promo') is not None:
+            row['apr_after_promo'] = row['promo_ends_on'] = None
         debts.append(row)
     if extra_monthly is None:
         prof = TaxProfile.query.filter_by(user_id=user_id).first()
@@ -6814,7 +6864,7 @@ def _finance_outlook(user_id):
     debts, net worth, DTI, monthly debt service, blended APR, and interest drain."""
     user = User.query.get(user_id)
     manual = FinanceAccount.query.filter(_visible(FinanceAccount, user_id)).all()
-    debts = Debt.query.filter(_visible(Debt, user_id)).order_by(Debt.apr.desc()).all()
+    debts = _by_current_rate(Debt.query.filter(_visible(Debt, user_id)).all())
 
     manual_assets = sum(float(a.balance or 0) for a in manual)
 
@@ -6842,7 +6892,7 @@ def _finance_outlook(user_id):
     net_worth = total_assets - total_debt
     monthly_debt_service = sum(float(x.min_payment or 0) for x in debts)
     monthly_interest = sum(x.monthly_interest() for x in debts)
-    blended_apr = round(sum(float(x.balance or 0) * float(x.apr or 0) for x in debts) / total_debt, 2) if total_debt else 0
+    blended_apr = round(sum(float(x.balance or 0) * x.current_apr() for x in debts) / total_debt, 2) if total_debt else 0
     income = _finance_income(user)
     dti = round(monthly_debt_service / income * 100, 1) if income else None
 
@@ -6873,7 +6923,7 @@ def _finance_outlook(user_id):
     has_irregular = any(r.irregular for r in income_rows)
 
     # Highlight the single most expensive debt (highest APR with a balance)
-    worst = max((x for x in debts if float(x.balance or 0) > 0), key=lambda x: float(x.apr or 0), default=None)
+    worst = max((x for x in debts if float(x.balance or 0) > 0), key=lambda x: x.current_apr(), default=None)
 
     return {
         'net_worth': round(net_worth, 2),
@@ -6926,7 +6976,7 @@ def finance_ai_read():
         o = _finance_outlook(uid)
         question = (request.get_json() or {}).get('question') or ''
         debt_lines = "; ".join(
-            f"{d['name']} ${d['balance']:,.0f} @ {d['apr']}%{' (secured)' if d['secured'] else ''}, min ${d['min_payment']:,.0f}/mo"
+            f"{d['name']} ${d['balance']:,.0f} @ {d['apr']}%{_promo_note(d)}{' (secured)' if d['secured'] else ''}, min ${d['min_payment']:,.0f}/mo"
             for d in o['debts']
         ) or "none"
         irregular_note = ""
@@ -7492,8 +7542,8 @@ def _overview_facts(p, obs):
     # cheapest debts in the picture and are the least likely to change any advice.
     _debts = o.get('debts') or []
     for d in _debts[:12]:
-        L.append("  %s: %s @ %s%%%s, min %s/mo" % (
-            d.get('name'), _money(d.get('balance')), d.get('apr'),
+        L.append("  %s: %s @ %s%%%s%s, min %s/mo" % (
+            d.get('name'), _money(d.get('balance')), d.get('apr'), _promo_note(d),
             ' (secured)' if d.get('secured') else '', _money(d.get('min_payment'))))
     if len(_debts) > 12:
         L.append("  (+%d smaller/cheaper debts)" % (len(_debts) - 12))
@@ -11751,11 +11801,9 @@ def get_dividend_summary():
         return jsonify({'error': str(e)}), 500
 
 # Phase 2: Portfolio endpoints
-# Symbols that are NOT real, quotable tickers — manual placeholder/total lines
-# (e.g. the Transamerica 401k aggregate). Never send these to the price provider;
-# yfinance retries ~20s trying to resolve them, which pushed cold-cache portfolio
-# loads past the request timeout. Their stored current_price (= cost) is kept.
-NONQUOTABLE_SYMBOLS = {'TA401K'}
+# NONQUOTABLE_SYMBOLS (data_fetcher): placeholder lines such as the 401k aggregate. Never
+# sent to the price provider -- yfinance retries ~20s trying to resolve them, which pushed
+# cold-cache portfolio loads past the request timeout. Their stored current_price is kept.
 
 
 @app.route('/api/portfolio/list', methods=['GET'])

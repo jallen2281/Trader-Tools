@@ -152,6 +152,85 @@ check('a negligible strategy gap is not worth a finding',
       not any(x['key'] == 'strategy_gap'
               for x in P.findings(P.compare(cheap, 0, start=START), cheap)))
 
+print('\n--- a promotional rate ends, and the plan knows it ---')
+# The balance-transfer shape: 0% until a date, then a card rate. Ten months in from
+# 2026-01-15 is 2026-11-15, so a promo ending that day covers exactly ten months.
+def promo(did, name, bal, minp, ends, after, apr=0.0):
+    d = debt(did, name, bal, apr, minp)
+    d.update(promo_ends_on=ends, apr_after_promo=after, type='credit_card')
+    return d
+
+flat = P.simulate([promo(1, 'BT', 1000.0, 100.0, '2026-11-15', 28.0)], 0, start=START)
+check('a promo that outlasts the balance costs nothing',
+      flat['total_interest'] == 0.0 and flat['months'] == 10, flat)
+check('and its expiry row shows nothing left', flat['promo_expiries'][0]['balance_left'] == 0,
+      flat['promo_expiries'])
+check('ten months fit inside the promo', flat['promo_expiries'][0]['promo_months'] == 10,
+      flat['promo_expiries'])
+check('clearing it in time takes 100 a month',
+      flat['promo_expiries'][0]['payment_to_clear'] == 100.0, flat['promo_expiries'])
+
+late = P.simulate([promo(1, 'BT', 1500.0, 100.0, '2026-11-15', 24.0)], 0, start=START)
+check('500 is still owed when the promo ends',
+      late['promo_expiries'][0]['balance_left'] == 500.0, late['promo_expiries'])
+# Nothing for ten months, then 2% a month on what is left: 10.00 on 500, 8.20 on 410,
+# 6.36, 4.49, 2.58, 0.63 -- 32.27 by hand. Any interest before the switch would show here.
+check('interest starts at the switch, not before',
+      late['total_interest'] == 32.27, late['total_interest'])
+forever = P.simulate([debt(1, 'BT', 1500.0, 0.0, 100.0)], 0, start=START)
+check('without the end date the same debt looks free', forever['total_interest'] == 0.0,
+      forever['total_interest'])
+
+straddle = P.simulate([promo(1, 'BT', 1500.0, 100.0, '2026-11-14', 24.0)], 0, start=START)
+check('a month that straddles the end date is charged the after rate',
+      straddle['promo_expiries'][0]['promo_months'] == 9
+      and straddle['promo_expiries'][0]['balance_left'] == 600.0, straddle['promo_expiries'])
+
+# Avalanche must re-rank when the rate jumps. 0% card is last while it is 0%, and first
+# once it is the most expensive thing left.
+mixed = [debt(1, 'Card 22%', 6000.0, 22.0, 150.0),
+         promo(2, 'BT 0% then 29%', 4000.0, 40.0, '2026-04-15', 29.0)]
+av = P.simulate(mixed, 300, 'avalanche', start=START)
+static = P.simulate([dict(mixed[0]), dict(mixed[1], promo_ends_on=None)], 300, 'avalanche',
+                    start=START)
+check('with the jump modelled it costs more than the 0%-forever fiction',
+      av['total_interest'] > static['total_interest'],
+      (av['total_interest'], static['total_interest']))
+check('and the 29% balance is cleared first once it is 29%',
+      av['order'][0]['name'] == 'BT 0% then 29%', av['order'])
+check('the fiction leaves it until last', static['order'][0]['name'] == 'Card 22%',
+      static['order'])
+
+half = P.simulate([dict(debt(1, 'X', 1000.0, 0.0, 100.0), promo_ends_on='2026-03-15')], 0,
+                  start=START)
+check('an end date with no after-rate is not a promo', half['promo_expiries'] == [],
+      half['promo_expiries'])
+past = P.simulate([promo(1, 'BT', 1000.0, 100.0, '2025-12-01', 24.0)], 0, start=START)
+check('a promo that ended before the plan starts is not reported',
+      past['promo_expiries'] == [], past['promo_expiries'])
+check('and the debt is charged its after rate from month one', past['total_interest'] > 0,
+      past['total_interest'])
+
+fl = P.findings(P.compare([promo(1, 'BT', 1500.0, 100.0, '2026-11-15', 24.0)], 0,
+                          start=START), [promo(1, 'BT', 1500.0, 100.0, '2026-11-15', 24.0)])
+pk = [x for x in fl if x['key'] == 'promo_balance_left:1']
+check('a balance left at the end of a promo is a warning',
+      pk and pk[0]['severity'] == 'warning' and pk[0]['amount'] == 500.0, fl)
+check('which names the payment that would clear it in time',
+      pk and '$150' in pk[0]['detail'], pk and pk[0]['detail'])
+fl2 = P.findings(P.compare(flat_in := [promo(1, 'BT', 1000.0, 100.0, '2026-11-15', 28.0)], 0,
+                           start=START), flat_in)
+check('a promo that clears in time says nothing',
+      not any(x['key'].startswith('promo_') for x in fl2), [x['key'] for x in fl2])
+bare = [dict(debt(1, 'Mystery 0% card', 2000.0, 0.0, 50.0), type='credit_card')]
+fl3 = P.findings(P.compare(bare, 0, start=START), bare)
+check('a 0% card with no end date is flagged',
+      any(x['key'] == 'promo_no_end:1' for x in fl3), [x['key'] for x in fl3])
+plan0 = [dict(debt(1, 'Tuition', 2000.0, 0.0, 50.0), type='other')]
+check('a 0% loan that is not a card is left alone',
+      not any(x['key'].startswith('promo_no_end')
+              for x in P.findings(P.compare(plan0, 0, start=START), plan0)))
+
 print('\n' + ('=' * 60))
 if fails:
     print('FAILED (%d):' % len(fails))

@@ -1072,6 +1072,16 @@ class Debt(db.Model):
     # Same lesson as balance_as_of one column over: a number read off a statement is only
     # true as of a date, so store the date with the number. NULL means never stated.
     apr_as_of = db.Column(db.Date)
+    # When a promotional rate ends, and what the debt costs after it.
+    #
+    # `apr` is the rate charged NOW -- that is what Plaid writes (apr_for_card picks the
+    # slice of the balance actually accruing) and what every current-cost figure reads. A
+    # 0% balance transfer is therefore stored as apr 0, which is true today and false in
+    # month 22: on its own it makes the payoff plan treat the transferred balance as free
+    # forever, and send nothing to it until every other debt is gone. These two columns are
+    # the rest of the contract. Both NULL means no promo is known.
+    promo_ends_on = db.Column(db.Date)
+    apr_after_promo = db.Column(db.Numeric(6, 3, asdecimal=False))
     # Charges that are not interest. A tuition payment plan is the case that forced this:
     # 0% APR, but an enrolment fee each semester and a service charge on every instalment.
     # With only an APR field such a debt looks free, when it can easily cost more than a
@@ -1114,6 +1124,27 @@ class Debt(db.Model):
         return round(sum(r['amount'] for r in self.fee_lines_list()
                          if r['frequency'] == 'one_time'), 2)
 
+    def promo_active(self, today=None):
+        """True while a recorded promotional rate still applies."""
+        return bool(self.promo_ends_on and self.apr_after_promo is not None
+                    and (today or date.today()) <= self.promo_ends_on)
+
+    def current_apr(self, today=None):
+        """The rate being charged today.
+
+        The stored APR, except once a recorded promo has ended: then the stored 0% is a
+        figure from before the end date and the after-promo rate is the better reading --
+        unless the APR was re-read AFTER the promo ended (a Plaid refresh, an edit), in
+        which case that newer reading wins. Without this a card whose 0% ran out in March
+        would go on reporting no interest until someone noticed.
+        """
+        today = today or date.today()
+        if (self.promo_ends_on and self.apr_after_promo is not None
+                and today > self.promo_ends_on
+                and not (self.apr_as_of and self.apr_as_of > self.promo_ends_on)):
+            return float(self.apr_after_promo)
+        return float(self.apr or 0)
+
     def effective_apr(self):
         """What the debt actually costs a year, as a rate, fees included.
 
@@ -1124,11 +1155,11 @@ class Debt(db.Model):
         """
         bal = float(self.balance or 0)
         if bal <= 0:
-            return float(self.apr or 0)
-        return round(float(self.apr or 0) + self.annual_fees() / bal * 100.0, 2)
+            return self.current_apr()
+        return round(self.current_apr() + self.annual_fees() / bal * 100.0, 2)
 
     def monthly_interest(self):
-        return round(float(self.balance or 0) * float(self.apr or 0) / 100.0 / 12.0, 2)
+        return round(float(self.balance or 0) * self.current_apr() / 100.0 / 12.0, 2)
 
     def monthly_cost(self):
         """Interest plus the fees, which is what actually leaves each month."""
@@ -1158,9 +1189,15 @@ class Debt(db.Model):
             'share_level': self.share_level or 'none',
             'entity_id': self.entity_id,
             'id': self.id, 'name': self.name, 'type': self.type, 'lender': self.lender,
-            'balance': float(self.balance or 0), 'apr': float(self.apr or 0),
+            # The rate charged today (see current_apr), which is what every reader of this
+            # dict -- the debts table, the advisor, the planner -- means by "apr".
+            'balance': float(self.balance or 0), 'apr': self.current_apr(),
             'balance_as_of': self.balance_as_of.isoformat() if self.balance_as_of else None,
             'apr_as_of': self.apr_as_of.isoformat() if self.apr_as_of else None,
+            'promo_ends_on': self.promo_ends_on.isoformat() if self.promo_ends_on else None,
+            'apr_after_promo': (float(self.apr_after_promo)
+                                if self.apr_after_promo is not None else None),
+            'promo_active': self.promo_active(),
             'apr_age_days': self.apr_age_days(),
             'min_payment': float(self.min_payment or 0), 'secured': bool(self.secured),
             'credit_limit': float(self.credit_limit) if self.credit_limit is not None else None,

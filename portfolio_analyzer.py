@@ -10,7 +10,7 @@ import yfinance as yf
 import logging
 import traceback
 from models import db, Portfolio, OptionsPosition, Transaction, PortfolioSnapshot, Dividend
-from data_fetcher import normalize_crypto_symbol
+from data_fetcher import normalize_crypto_symbol, is_quotable
 from sqlalchemy import func
 
 logger = logging.getLogger(__name__)
@@ -384,6 +384,8 @@ class PortfolioAnalyzer:
             # Update stock prices - normalize crypto symbols for yfinance
             symbol_map = {}
             yf_symbols = []
+            # Placeholder lines keep their stored price; see data_fetcher.NONQUOTABLE_SYMBOLS.
+            stock_holdings = [h for h in stock_holdings if is_quotable(h.symbol)]
             for h in stock_holdings:
                 yf_sym = normalize_crypto_symbol(h.symbol, h.asset_type)
                 symbol_map[yf_sym] = h.symbol
@@ -493,6 +495,8 @@ class PortfolioAnalyzer:
             daily_change = 0
             previous_total = 0
             for h in holdings:
+                if not is_quotable(h.symbol):
+                    continue
                 try:
                     ticker = yf.Ticker(h.symbol)
                     hist = ticker.history(period='5d')
@@ -521,6 +525,8 @@ class PortfolioAnalyzer:
             total_weight = 0
             
             for holding in stock_holdings:
+                if not is_quotable(holding.symbol):
+                    continue
                 try:
                     ticker = yf.Ticker(holding.symbol)
                     hist = ticker.history(period='1mo')
@@ -755,6 +761,8 @@ class PortfolioAnalyzer:
         """Calculate how much this position contributes to portfolio risk"""
         try:
             if holding_type == 'stock':
+                if not is_quotable(holding.symbol):
+                    return 0
                 ticker = yf.Ticker(holding.symbol)
                 hist = ticker.history(period='1mo')
                 

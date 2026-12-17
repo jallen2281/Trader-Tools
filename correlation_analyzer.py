@@ -11,7 +11,7 @@ from typing import Dict, List, Tuple
 import logging
 import traceback
 from models import db, Portfolio, OptionsPosition
-from data_fetcher import normalize_crypto_symbol
+from data_fetcher import normalize_crypto_symbol, is_quotable
 
 logger = logging.getLogger(__name__)
 
@@ -70,7 +70,10 @@ class CorrelationAnalyzer:
                 return {'error': 'No portfolio found'}
             
             # Normalize symbols (e.g., crypto AVAX → AVAX-USD for yfinance)
-            symbols = [normalize_crypto_symbol(pos.symbol, pos.asset_type) for pos in positions]
+            # Placeholder lines (the 401k lump) are never sent to Yahoo; the analysis below
+            # already drops anything without price data, so asking only produced an error.
+            symbols = [normalize_crypto_symbol(pos.symbol, pos.asset_type) for pos in positions
+                       if is_quotable(pos.symbol)]
             # Deduplicate while preserving order
             symbols = list(dict.fromkeys(symbols))
             

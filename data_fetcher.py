@@ -31,6 +31,18 @@ logger = logging.getLogger(__name__)
 CRYPTO_PAIR_SUFFIXES = ('-USD', '-EUR', '-GBP', '-JPY', '-BTC', '-ETH', '-USDT', '-BUSD')
 
 
+# Symbols that are NOT real tickers: hand-tracked placeholder lines, such as the
+# Transamerica 401k entered as one lump lot. Yahoo answers them with "No data found, symbol
+# may be delisted" after ~20s of retries, so every module that prices holdings checks this
+# first and leaves the stored price (= cost) alone. One list, here, because the per-module
+# copies are how the 1-day, 5-day, 1-month and 3-month lookups each kept asking.
+NONQUOTABLE_SYMBOLS = frozenset({'TA401K'})
+
+
+def is_quotable(symbol):
+    return (symbol or '').upper().strip() not in NONQUOTABLE_SYMBOLS
+
+
 def normalize_crypto_symbol(symbol, asset_type=None):
     """
     Normalize crypto symbols for yfinance compatibility.

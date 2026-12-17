@@ -36,17 +36,36 @@ def _add_months(d, n):
     return date(y, m, day)
 
 
+def _as_date(v):
+    if v is None or isinstance(v, date):
+        return v
+    try:
+        return date.fromisoformat(str(v)[:10])
+    except ValueError:
+        return None
+
+
 def _prepare(debts):
     out = []
     for d in debts or []:
         bal = float(d.get('balance') or 0)
         if bal <= 0:
             continue
+        ends = _as_date(d.get('promo_ends_on'))
+        after = d.get('apr_after_promo')
+        has_promo = ends is not None and after is not None
         out.append({
             'id': d.get('id'),
             'name': d.get('name') or 'debt',
             'balance': bal,
+            'opening_balance': bal,
             'apr': max(float(d.get('apr') or 0), 0.0),
+            # A promo is an end date AND a rate to switch to; half of one is not modelled.
+            'promo_ends_on': ends if has_promo else None,
+            'apr_after_promo': max(float(after), 0.0) if has_promo else None,
+            # What is still owed when the promo rate stops applying. Seeded with the opening
+            # balance, which is the answer if the promo ends before the first month does.
+            'promo_left': bal if has_promo else None,
             'min_payment': max(float(d.get('min_payment') or 0), 0.0),
             'interest_paid': 0.0,
             'paid': 0.0,
@@ -54,12 +73,40 @@ def _prepare(debts):
     return out
 
 
-def _order(debts, strategy):
+def _rate(d, start, month):
+    """The APR charged in `month` (1-based) of the plan.
+
+    The promo rate holds only for months that END on or before the promo's last day. A
+    month straddling the end date is charged the full after-promo rate: that overstates
+    one month by a few days' interest, which is the safe direction for a plan someone is
+    going to rely on to beat a deadline.
+    """
+    if d['promo_ends_on'] is None or _add_months(start, month) <= d['promo_ends_on']:
+        return d['apr']
+    return d['apr_after_promo']
+
+
+def _order(debts, strategy, start=None, month=1):
     if strategy == 'snowball':
         # Smallest balance first; APR breaks ties so the cheaper win comes first.
         return sorted(debts, key=lambda d: (d['balance'], -d['apr']))
-    # Avalanche: highest rate first, larger balance breaking ties because it accrues more.
-    return sorted(debts, key=lambda d: (-d['apr'], -d['balance']))
+    # Avalanche: highest rate THIS month first, larger opening balance breaking ties
+    # because it accrues more. Re-ranked monthly, because a promo ending changes which
+    # debt is the expensive one -- a transferred balance is rightly last at 0% and may be
+    # first the month the rate jumps. The tie-break uses the opening balance, not the
+    # current one, so two equal-rate debts never swap places mid-plan.
+    start = start or date.today()
+    return sorted(debts, key=lambda d: (-_rate(d, start, month), -d['opening_balance']))
+
+
+def _level_payment(balance, apr, months):
+    """The flat monthly payment that clears `balance` in `months` at `apr`."""
+    if months <= 0:
+        return None
+    r = apr / 100.0 / 12.0
+    if r <= 0:
+        return balance / months
+    return balance * r / (1 - (1 + r) ** -months)
 
 
 def simulate(debts, extra_monthly=0.0, strategy='avalanche', start=None,
@@ -75,19 +122,23 @@ def simulate(debts, extra_monthly=0.0, strategy='avalanche', start=None,
     if not rows:
         return {'strategy': strategy, 'months': 0, 'total_interest': 0.0, 'total_paid': 0.0,
                 'debt_free_on': None, 'order': [], 'never_pays_off': [],
+                'promo_expiries': [],
                 'monthly_outlay': round(float(extra_monthly or 0), 2), 'balances': []}
 
     extra = max(float(extra_monthly or 0), 0.0)
     # The total sent out each month stays flat for the life of the plan: as a debt clears,
     # its payment is redirected rather than pocketed.
     outlay = sum(d['min_payment'] for d in rows) + extra
-    order = _order(rows, strategy)
+    order = _order(rows, strategy, start)
     cleared, balances = [], []
+    any_promo = any(d['promo_ends_on'] for d in rows)
 
     month = 0
     while any(d['balance'] > 0 for d in rows) and month < max_months:
         month += 1
         budget = outlay
+        if strategy != 'snowball' and any_promo:
+            order = _order(rows, strategy, start, month)
 
         # Interest first, then minimums, then everything left over onto the target. Charging
         # interest before payment is what a lender does; doing it the other way round
@@ -95,7 +146,7 @@ def simulate(debts, extra_monthly=0.0, strategy='avalanche', start=None,
         for d in rows:
             if d['balance'] <= 0:
                 continue
-            interest = d['balance'] * d['apr'] / 100.0 / 12.0
+            interest = d['balance'] * _rate(d, start, month) / 100.0 / 12.0
             d['balance'] += interest
             d['interest_paid'] += interest
 
@@ -128,10 +179,28 @@ def simulate(debts, extra_monthly=0.0, strategy='avalanche', start=None,
                                 'total_paid': round(d['paid'], 2)})
         balances.append({'month': month,
                          'total_balance': round(sum(max(d['balance'], 0) for d in rows), 2)})
+        for d in rows:
+            if d['promo_ends_on'] and _add_months(start, month) <= d['promo_ends_on']:
+                d['promo_left'] = max(d['balance'], 0.0)
 
     never = [{'id': d['id'], 'name': d['name'], 'balance': round(d['balance'], 2),
               'reason': 'the payment does not cover the interest at this APR'}
              for d in rows if d['balance'] > 0]
+
+    promos = []
+    for d in rows:
+        if not d['promo_ends_on'] or d['promo_ends_on'] < start:
+            continue
+        months_in = 0
+        while _add_months(start, months_in + 1) <= d['promo_ends_on']:
+            months_in += 1
+        pay = _level_payment(d['opening_balance'], d['apr'], months_in)
+        promos.append({'id': d['id'], 'name': d['name'],
+                       'promo_ends_on': d['promo_ends_on'].isoformat(),
+                       'promo_apr': d['apr'], 'apr_after_promo': d['apr_after_promo'],
+                       'promo_months': months_in,
+                       'balance_left': round(d['promo_left'], 2),
+                       'payment_to_clear': round(pay, 2) if pay is not None else None})
 
     done = month if not never else None
     return {
@@ -145,6 +214,9 @@ def simulate(debts, extra_monthly=0.0, strategy='avalanche', start=None,
         # Payoff order, soonest first — the sequence someone actually follows.
         'order': cleared,
         'never_pays_off': never,
+        # One row per debt on a promotional rate: what is still owed when the rate changes,
+        # and the flat payment that would have cleared it in time.
+        'promo_expiries': promos,
         'balances': balances,
     }
 
@@ -222,6 +294,39 @@ def findings(plan_compare, debts, today=None):
             'amount': saved,
         })
 
+    for p in (av.get('promo_expiries') or []):
+        if p['balance_left'] < 1:
+            continue
+        out.append({
+            'kind': 'debt', 'severity': 'warning', 'key': 'promo_balance_left:%s' % p['id'],
+            'title': '%s still owes %s when its %s%% rate ends on %s' % (
+                p['name'], _money(p['balance_left']), _pct(p['promo_apr']),
+                p['promo_ends_on']),
+            'detail': ('From then that balance accrues at %s%%. The plan leaves it there '
+                       'because the money goes to higher-rate debts first, which can still '
+                       'be the cheaper order -- the interest above already counts the jump. '
+                       'Clearing it before the change takes about %s a month over the %d '
+                       'months left.' % (_pct(p['apr_after_promo']),
+                                         _money(p['payment_to_clear']), p['promo_months'])
+                       if p['payment_to_clear'] is not None else
+                       'From then that balance accrues at %s%%.' % _pct(p['apr_after_promo'])),
+            'amount': p['balance_left'],
+        })
+
+    # A 0% card with no end recorded is planned as free for ever. Cards rarely are.
+    for d in debts or []:
+        if (float(d.get('balance') or 0) > 0 and float(d.get('apr') or 0) == 0
+                and (d.get('type') or '') == 'credit_card'
+                and not (d.get('promo_ends_on') and d.get('apr_after_promo') is not None)):
+            out.append({
+                'kind': 'debt', 'severity': 'note', 'key': 'promo_no_end:%s' % d.get('id'),
+                'title': '%s is planned at 0%% for good' % (d.get('name') or 'A card'),
+                'detail': 'If that is a promotional rate, record the date it ends and the '
+                          'rate after it. Until then the plan treats this balance as free '
+                          'and pays it last.',
+                'amount': float(d.get('balance') or 0),
+            })
+
     # A "your highest-rate debt is expensive" rule deliberately does NOT live here.
     # _finance_observations already raises high_apr_debt from the outlook, and two
     # observations saying the same thing about the same card is how an findings list starts
@@ -230,6 +335,11 @@ def findings(plan_compare, debts, today=None):
     rank = {'critical': 0, 'warning': 1, 'note': 2}
     out.sort(key=lambda f: (rank.get(f['severity'], 3), -abs(f.get('amount') or 0)))
     return out
+
+
+def _pct(n):
+    """24.49 -> '24.49', 0.0 -> '0'."""
+    return ('%.2f' % float(n or 0)).rstrip('0').rstrip('.')
 
 
 def _money(n):
