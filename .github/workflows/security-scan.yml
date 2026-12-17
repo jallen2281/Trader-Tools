@@ -35,9 +35,9 @@ jobs:
     name: Python dependencies
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.11'      # match the Dockerfile
 
@@ -72,12 +72,12 @@ jobs:
     name: Container image
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       # Built locally rather than pulled: this must scan the image this commit produces,
       # not whatever :latest happens to be in the registry.
       - name: Build image for scanning
-        uses: docker/build-push-action@v5
+        uses: docker/build-push-action@v7
         with:
           context: .
           push: false
@@ -97,7 +97,7 @@ jobs:
           trivyignores: .trivyignore.yaml   # hand-checked false positives, each scoped and dated
 
       - name: Upload results to the Security tab
-        uses: github/codeql-action/upload-sarif@v3
+        uses: github/codeql-action/upload-sarif@v4
         if: always()
         with:
           sarif_file: trivy.sarif
