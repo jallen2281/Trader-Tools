@@ -4152,6 +4152,85 @@ def _pair_transfers(user_id, since=None):
     return pairs
 
 
+# How far from its due day a card payment may post and still be taken as that payment.
+CARD_PAYMENT_EARLY_DAYS, CARD_PAYMENT_LATE_DAYS = 3, 7
+
+
+def _link_unfed_card_payments(user_id, since=None):
+    """Recognise payments to a card no bank feed covers, from the bill that declares them.
+
+    _pair_transfers needs both halves of a move, and a card that was never connected only
+    ever shows one. Its payment therefore counted as everyday spending every month --
+    "PAYPAL" $150.00 -- on top of whatever the card had bought. The bill stands in for the
+    missing half.
+
+    Narrow, for the same reason the pairing is. The payment's name is also the name on real
+    purchases, and a wrong match hides spending:
+      - the whole name must be the card's, its lender's or the bill's. "PAYPAL" is the card;
+        "PAYPAL PURCHASE" and "PAYPAL *STEAM" are shops,
+      - it must leave the account the bill is paid from, near the due day, and not be far
+        below the usual payment,
+      - one payment per due date, the nearest; two cards that could both claim it, neither,
+      - a row whose category a person chose is left alone.
+    A row linked earlier and since refiled by a bank update is put back. The card's balance
+    is not touched: only one side of it is visible from here. Returns the number filed.
+    """
+    cards = []
+    for b in RecurringBill.query.filter_by(user_id=user_id, active=True, frequency='monthly').all():
+        d = Debt.query.filter_by(id=b.linked_debt_id, user_id=user_id,
+                                 type='credit_card').first() if b.linked_debt_id else None
+        day = b.due_day or (b.next_due_date.day if b.next_due_date else None)
+        if not d or not day or _debt_is_bank_reported(user_id, d.id):
+            continue
+        usual = [float(v) for v in (b.amount, d.min_payment) if v and float(v) > 0]
+        cards.append((d.id, day, b.from_account_id,
+                      min(usual or [0.0]) * household_budget.BILL_AMOUNT_LOW,
+                      {recurring_detector.merchant_key(x)
+                       for x in (b.payee, b.name, d.name, d.lender)} - {''}))
+    if not cards:
+        return 0
+
+    def _due_near(posted, day):
+        for n in (-1, 0, 1):
+            first = _add_month(date(posted.year, posted.month, 1), n)
+            due = first.replace(day=min(day, (_add_month(first, 1) - timedelta(days=1)).day))
+            if -CARD_PAYMENT_EARLY_DAYS <= (posted - due).days <= CARD_PAYMENT_LATE_DAYS:
+                return due
+        return None
+
+    paid = {(did, _due_near(t.posted_at, day)) for did, day, _a, _f, _n in cards
+            for t in SpendTransaction.query.filter_by(user_id=user_id, to_debt_id=did,
+                                                      category='transfer').all()}
+    q = SpendTransaction.query.filter(
+        SpendTransaction.user_id == user_id,
+        SpendTransaction.plaid_account_id.isnot(None),
+        SpendTransaction.paired_deposit_id.is_(None),
+        SpendTransaction.to_account_id.is_(None),
+        SpendTransaction.debt_id.is_(None),
+        SpendTransaction.category_locked.isnot(True),
+        SpendTransaction.amount > 0)
+    if since:
+        q = q.filter(SpendTransaction.posted_at >= since)
+    best = {}
+    for t in q.all():
+        key = recurring_detector.merchant_key(t.merchant or t.description or '')
+        hits = []
+        for did, day, from_account, floor, names in cards:
+            due = _due_near(t.posted_at, day)
+            if (key in names and due and float(t.amount) >= floor
+                    and t.to_debt_id in (None, did)
+                    and from_account in (None, t.account_id)):
+                hits.append((did, due))
+        if len(hits) != 1 or hits[0] in paid:
+            continue
+        rank = (abs((t.posted_at - hits[0][1]).days), t.id)
+        if hits[0] not in best or rank < best[hits[0]][0]:
+            best[hits[0]] = (rank, t)
+    for (did, _due), (_rank, t) in best.items():
+        _apply_transfer_to(t, 'debt:%d' % did)
+    return len(best)
+
+
 # Kinds that count toward neither income nor spending. A deposit sitting in one of these
 # is money the books are treating as though it never arrived.
 UNCOUNTED_DEPOSIT_KINDS = ('transfer_in', 'unknown')
@@ -5401,6 +5480,12 @@ def _plaid_sync_item(item, client=None, backfill=False):
         _pair_transfers(item.user_id, since=None if backfill else date.today() - timedelta(days=45))
     except Exception as e:
         logger.warning('plaid: pairing transfers failed for item %s: %s', item.id, e)
+    # What pairing cannot reach: a card with no feed has no second half to find.
+    try:
+        _link_unfed_card_payments(item.user_id,
+                                  since=None if backfill else date.today() - timedelta(days=45))
+    except Exception as e:
+        logger.warning('plaid: linking card payments failed for item %s: %s', item.id, e)
     # File new income against the source it came from, using what the user has already
     # taught us about each payer. Without this a paycheck arrives every fortnight with no
     # income source and therefore no book, and the whole income side reads as unassigned.
