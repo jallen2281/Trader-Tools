@@ -102,6 +102,13 @@ check('nor is a loan payment', not A._looks_like_card_payment('NELNET LOAN PMT')
 guess('NELNET LOAN PMT', 'debt')
 check('nor an insurance premium', not A._looks_like_card_payment('STATE FARM INS PYMT'))
 
+print('\n--- a balance transfer is moved debt, and its fee is not ---')
+for d in ('BALANCE TRANSFER', 'Balance Transfer AMERICAN EXPRESS'):
+    check('%-34s moves debt' % d, A._looks_like_balance_transfer(d))
+    guess(d, 'transfer')
+check('the fee is a real cost', not A._looks_like_balance_transfer('BALANCE TRANSFER FEE'))
+guess('BALANCE TRANSFER FEE', 'debt')
+
 print('\n--- a description that names an account outranks Plaid ---')
 # Plaid's category is consulted BEFORE the keyword rules and is usually better, but it
 # cannot know which way money moved between two of his own accounts. It called "Online

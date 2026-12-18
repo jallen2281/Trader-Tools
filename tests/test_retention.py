@@ -27,7 +27,8 @@ def _fk_on(dbapi_conn, _rec):
 
 
 from models import (db, User, FinanceAccount, Debt, IncomeSource, IncomeEvent,   # noqa: E402
-                    RecurringBill, BudgetCategory, SpendTransaction, TaxDocument,
+                    RecurringBill, BudgetCategory, EverydayTarget,
+                    SpendTransaction, TaxDocument,
                     AIInsight, UserSession, Watchlist, Notification, PlaidItem)
 import retention as R                                        # noqa: E402
 import plaid_client as pc                                    # noqa: E402
@@ -81,6 +82,7 @@ def seed_user_data(uid, tag):
         RecurringBill(user_id=uid, name=tag + '-rent', amount=900, linked_debt_id=debt.id,
                       from_account_id=acct.id),
         BudgetCategory(user_id=uid, category='food', monthly_limit=500),
+        EverydayTarget(user_id=uid, group_key='food', monthly_target=150),
         SpendTransaction(user_id=uid, posted_at=NOW.date(), description=tag + '-buy',
                          amount=25, account_id=acct.id, tax_document_id=doc.id),
         AIInsight(user_id=uid, kind='finance', input_hash=tag + 'h', content='x',
@@ -147,6 +149,7 @@ with app.app_context():
     for model, name in ((FinanceAccount, 'FinanceAccount'), (Debt, 'Debt'),
                         (IncomeSource, 'IncomeSource'), (IncomeEvent, 'IncomeEvent'),
                         (RecurringBill, 'RecurringBill'), (BudgetCategory, 'BudgetCategory'),
+                        (EverydayTarget, 'EverydayTarget'),
                         (SpendTransaction, 'SpendTransaction'), (TaxDocument, 'TaxDocument'),
                         (AIInsight, 'AIInsight'), (Watchlist, 'Watchlist'),
                         (PlaidItem, 'PlaidItem'),

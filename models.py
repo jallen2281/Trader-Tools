@@ -2132,6 +2132,26 @@ class BudgetCategory(db.Model):
         }
 
 
+class EverydayTarget(db.Model):
+    """What the household means to spend a month on one everyday line of the monthly budget.
+
+    Not a BudgetCategory, because the two limits cover different things. A category limit is
+    measured against everything in the category, bills included: 'transportation 1000' has a
+    $650 truck payment inside it. An everyday target is only the part a person decides week
+    to week, with the bills taken out. Keys are household_budget.GROUP_KEYS."""
+    __tablename__ = 'everyday_targets'
+
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey('users.id'), nullable=False, index=True)
+    group_key = db.Column(db.String(20), nullable=False)
+    monthly_target = db.Column(db.Numeric(12, 2, asdecimal=False), nullable=False, default=0)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    __table_args__ = (
+        db.UniqueConstraint('user_id', 'group_key', name='uq_everyday_target'),
+    )
+
+
 class SpendTransaction(db.Model):
     """One actual spend (or refund). This is what turns the Budget card from
     limit-vs-committed into limit-vs-actual: _budget_rollup sums these per category for the

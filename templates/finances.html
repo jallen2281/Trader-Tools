@@ -184,6 +184,19 @@
         <div id="spendBody"><p class="muted">Loading&hellip;</p></div>
     </div>
 
+    <!-- Monthly budget -->
+    <div class="fin-card" id="hbCard">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:10px;">
+            <h2 style="margin:0;">Monthly budget <span class="muted" style="font-size:0.62em;font-weight:400;">what is really left for the cards</span></h2>
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-size:0.85em;">
+                <label class="muted" for="hbAdjust">try a change $/mo</label>
+                <input id="hbAdjust" type="number" step="50" class="fin-in" style="width:95px;padding:4px 8px;" value="" placeholder="0" title="Extra income, a refinance or a cut, per month. Nothing is saved." onchange="loadHouseholdBudget()">
+                <button class="btn2 primary" onclick="openTargets()">Set targets</button>
+            </div>
+        </div>
+        <div id="hbBody"><p class="muted">Loading&hellip;</p></div>
+    </div>
+
     <!-- Debt payoff plan -->
     <div class="fin-card" id="debtPlanCard">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;flex-wrap:wrap;gap:10px;">
@@ -239,7 +252,7 @@
     <!-- Budget -->
     <div class="fin-card">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;flex-wrap:wrap;gap:10px;">
-            <h2 style="margin:0;">Budget <span class="muted" style="font-size:0.65em;font-weight:400;">limit vs actual spend</span></h2>
+            <h2 style="margin:0;">Category limits <span class="muted" style="font-size:0.65em;font-weight:400;">limit vs actual spend, bills included</span></h2>
             <button class="btn2 primary" onclick="openBudget(null)">+ Set Budget</button>
         </div>
         <div id="budgetBody"><p class="muted">Loading…</p></div>
@@ -808,10 +821,10 @@
             // body is still unread on the success path, so this is the only read
             const saved = await r.json().catch(() => ({}));
             await applyShareEntity('debt', id || saved.id);
-            closeModal(); loadOutlook();
+            closeModal(); loadOutlook(); loadBudgeting();
         }catch(e){ document.getElementById('dMsg').textContent=e.message; }
     }
-    async function delDebt(id){ if(!confirm('Delete this debt?'))return; await fetch(`/api/finance/debts/${id}`,{method:'DELETE',credentials:'same-origin'}); loadOutlook(); }
+    async function delDebt(id){ if(!confirm('Delete this debt?'))return; await fetch(`/api/finance/debts/${id}`,{method:'DELETE',credentials:'same-origin'}); loadOutlook(); loadBudgeting(); }
 
     /* account modal */
     function openAccount(a) {
@@ -980,6 +993,7 @@
             REC = rec; CREDIT = cred; PLAN = plan;
             renderBills(bills); renderBudgets(budgets.budgets||[]); renderCashflow(cash); renderSpending(txns); renderRecurring(rec); renderCredit(cred); renderDebtPlan(plan); renderDrift(drift);
             loadLedger();
+            loadHouseholdBudget();
         } catch(e){ document.getElementById('billsBody').innerHTML='<p class="neg" style="padding:12px;">Could not load budgeting.</p>'; }
     }
     function renderBills(d) {
@@ -996,6 +1010,117 @@
                 <td style="text-align:right;white-space:nowrap;"><button class="link-btn" onclick='openBill(${attrJson(b)})'>edit</button> <button class="link-btn danger" onclick="delBill(${b.id})">✕</button></td>
             </tr>`).join('')+'</tbody></table></div>';
     }
+    /* ---- monthly budget: take-home, less bills, less everyday, is what the cards get ---- */
+    let HB = null;
+    async function loadHouseholdBudget() {
+        const q = new URLSearchParams(), m = spendMonth();
+        const adj = parseFloat(document.getElementById('hbAdjust').value)||0;
+        if(m) q.set('month', m);
+        if(adj) q.set('adjust', adj);
+        try {
+            const r = await fetch('/api/finance/household-budget?'+q, {credentials:'same-origin'});
+            const d = await r.json();
+            if(!r.ok) throw new Error(d.error||'fail');
+            renderHouseholdBudget(d);
+        } catch(e) { document.getElementById('hbBody').innerHTML='<p class="neg" style="padding:12px;">Could not load the monthly budget.</p>'; }
+    }
+    function hbMonth(ym) {
+        const [y,m]=String(ym).split('-').map(Number);
+        return ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'][m-1]+' '+y;
+    }
+    function renderHouseholdBudget(d) {
+        HB = d;
+        const el=document.getElementById('hbBody'), ev=d.everyday, left=d.left_for_cards;
+        const pay=d.payoff, grows=d.projected_card_change, out=[];
+        if(!d.income.total && !d.bills.total && !ev.groups.length){
+            el.innerHTML='<p class="muted" style="padding:12px;">Add your income and bills, and this will show what is left for your cards each month.</p>';
+            return;
+        }
+
+        /* The verdict first. A payoff date is only worth showing if the money exists. */
+        if(pay && pay.status==='clears') {
+            out.push(`<div style="margin-bottom:14px;font-size:1.02em;"><strong class="pos">${fmt(left)}/mo for the cards.</strong> At that pace they are paid off ${esc(pay.debt_free_on)} (${pay.months} months), with ${fmt(pay.total_interest)} in interest.</div>`);
+        } else if(pay) {
+            const head = left<0 ? `${fmt(-left)}/mo short before paying anything on the cards.`
+                                : `${fmt(left)}/mo for the cards, which is not enough.`;
+            out.push(`<div class="fire" style="margin-bottom:14px;"><strong>${head}</strong> The card minimums add up to ${fmt(pay.minimums)}${grows>0?`, and with interest the cards would grow about ${fmt(grows)} a month`:''}.</div>`);
+        } else {
+            out.push(`<div style="margin-bottom:14px;font-size:1.02em;"><strong class="${left<0?'neg':'pos'}">${left<0?`${fmt(-left)}/mo short.`:`${fmt(left)}/mo left over.`}</strong> No card balances to pay down.</div>`);
+        }
+
+        const line=(label,note,amt,cls)=>`<tr><td>${label}${note?`<div class="muted" style="font-size:0.8em;">${note}</div>`:''}</td><td style="text-align:right;white-space:nowrap;" class="${cls||''}">${amt}</td></tr>`;
+        const bills=d.bills.rows.map(b=>`${esc(b.name)} ${fmt(b.monthly)}`).join(' &middot; ');
+        out.push('<div style="overflow-x:auto;"><table class="fin-table"><tbody>'+
+            line('<strong>Take-home pay</strong>', d.income.sources.map(x=>`${esc(x.name)} ${fmt(x.monthly)} (${esc(x.basis)})`).join('<br>')+
+                (d.income.irregular_monthly?`<br>Not counted: irregular income, averaging ${fmt(d.income.irregular_monthly)} a month after tax set-aside`:''), fmt(d.income.total))+
+            line('<strong>Bills</strong>', `<details><summary style="cursor:pointer;">${d.bills.rows.length} bills, yearly ones spread out</summary>${bills}</details>`, fmt(-d.bills.total))+
+            (d.bills.undeclared.length?line('<strong>Paid regularly, but not in your bills</strong>', d.bills.undeclared.map(u=>`${esc(u.label)} ${fmt2(u.monthly)}`).join(' &middot; ')+'. Add these as bills so the cash-flow calendar sees them.', fmt(-d.bills.undeclared_total)):'')+
+            line('<strong>Everyday spending</strong>', ev.has_targets?`your targets. You have averaged ${fmt(ev.average)} a month`:'your average, until you set targets', fmt(-ev.planned))+
+            (d.adjust?line('<strong>The change you are trying</strong>','not saved',(d.adjust>0?'+':'')+fmt(d.adjust)):'')+
+            line('<strong>Left for the cards</strong>','',`<strong>${fmt(left)}</strong>`,left<0||(pay&&pay.status!=='clears')?'neg':'pos')+
+            (pay?line('Card interest', `on ${fmt(d.cards.balance)} at today's rates`, fmt(-d.card_interest)):'')+
+            '</tbody></table></div>');
+        if(pay && grows>0)
+            out.push(`<p class="muted" style="font-size:0.84em;margin:10px 0 0;">${d.everyday_to_hold>0
+                ? `To stop the cards growing from everyday spending alone, it would have to come down to ${fmt(d.everyday_to_hold)} a month.`
+                : 'Cutting everyday spending cannot stop the cards growing by itself, even at zero.'}</p>`);
+
+        /* Everyday lines against their targets, with a tick where today should be. */
+        if(ev.groups.length) {
+            out.push(`<h3 style="margin:20px 0 10px;font-size:1em;">Everyday spending, ${hbMonth(d.month)} <span class="muted" style="font-weight:400;font-size:0.86em;">${fmt(ev.actual)}${ev.has_targets?` of ${fmt(ev.planned)}`:''}${d.current?`, ${Math.round(d.elapsed*100)}% through the month`:''}</span></h3>`);
+            out.push(ev.groups.map(g=>{
+                const has=g.target!=null, act=Math.max(g.actual,0);
+                const pct=has?(g.target>0?Math.min(100,act/g.target*100):(act>0?100:0)):0;
+                const color=g.status==='over'?'#ef4444':(g.status==='ahead'?'#f59e0b':'#22c55e');
+                const tag=g.status==='over'?` <span class="neg" style="font-size:0.85em;">over by ${fmt(g.actual-g.target)}</span>`
+                        :(g.status==='ahead'?' <span class="warn" style="font-size:0.85em;">ahead of pace</span>':'');
+                return `<div style="margin-bottom:11px;">
+                    <div style="display:flex;justify-content:space-between;gap:10px;font-size:0.88em;margin-bottom:3px;"><span><strong>${esc(g.label)}</strong>${tag}</span><span style="white-space:nowrap;">${fmt(g.actual)}${has?` / ${fmt(g.target)}`:''} <span class="muted">avg ${fmt(g.average)}</span></span></div>
+                    ${has?`<div style="background:var(--bg-tertiary,#eee);border-radius:6px;height:8px;position:relative;overflow:hidden;"><div style="position:absolute;inset:0 auto 0 0;width:${pct.toFixed(1)}%;background:${color};"></div>${d.current?`<div style="position:absolute;top:0;bottom:0;left:${(d.elapsed*100).toFixed(1)}%;width:2px;background:var(--text-primary);opacity:0.55;"></div>`:''}</div>`:''}
+                </div>`;}).join(''));
+            if(ev.excluded_oneoffs) out.push(`<p class="muted" style="font-size:0.8em;margin:0;">The averages leave out ${fmt(ev.excluded_oneoffs)} of one-off purchases.</p>`);
+        }
+
+        /* What the balances actually did. This is the check on everything above it. */
+        if(d.cards.months.length) {
+            out.push('<h3 style="margin:20px 0 6px;font-size:1em;">Did the cards shrink?</h3><div style="overflow-x:auto;"><table class="fin-table"><thead><tr><th>Month</th><th style="text-align:right;">All cards</th><th>By card</th></tr></thead><tbody>'+
+                d.cards.months.slice().reverse().map(m=>`<tr><td><span style="white-space:nowrap;">${hbMonth(m.month)}</span>${m.so_far?' <span class="muted">so far</span>':''}</td>
+                    <td style="text-align:right;white-space:nowrap;" class="${m.change>0?'neg':'pos'}">${m.change>0?'grew':(m.change<0?'shrank':'no change')} ${m.change?fmt(Math.abs(m.change)):''}</td>
+                    <td class="muted" style="font-size:0.86em;">${m.cards.map(c=>`${esc(c.name)} ${c.change>0?'+':''}${fmt(c.change)}`).join(' &middot; ')}</td></tr>`).join('')+
+                '</tbody></table></div>'+
+                (d.cards.untracked.length?`<p class="muted" style="font-size:0.8em;margin:6px 0 0;">Not included, because no bank feed covers it: ${d.cards.untracked.map(esc).join(', ')}.</p>`:''));
+        }
+
+        if(pay) {
+            out.push('<h3 style="margin:20px 0 6px;font-size:1em;">What it takes</h3><div style="overflow-x:auto;"><table class="fin-table"><thead><tr><th>Paid off in</th><th style="text-align:right;">Per month</th><th style="text-align:right;">Still to find</th></tr></thead><tbody>'+
+                pay.required.map(r=>`<tr><td>${r.months/12} years</td><td style="text-align:right;">${fmt(r.payment)}</td><td style="text-align:right;" class="${r.change_needed?'neg':'pos'}">${r.change_needed?fmt(r.change_needed)+'/mo':'covered'}</td></tr>`).join('')+
+                '</tbody></table></div><p class="muted" style="font-size:0.8em;margin:6px 0 0;">This is arithmetic on your own numbers, not financial advice. New card purchases are already counted in the bills and everyday lines.</p>');
+        }
+        el.innerHTML = out.join('');
+    }
+    const HB_LINES = [['household','Groceries, household and shopping'],['food','Eating out and food'],['vehicles','Fuel and vehicles'],['farm','Farm'],['business','Business'],['home','Entertainment and home upkeep'],['other','Everything else']];
+    function openTargets() {
+        const by={}; ((HB&&HB.everyday.groups)||[]).forEach(g=>by[g.key]=g);
+        showModal(`<h2 style="margin:0 0 6px;">Everyday targets</h2>
+            <p class="muted" style="font-size:0.84em;margin:0 0 6px;">What you mean to spend each month, bills not included. Leave a line blank to plan on its average.</p>
+            ${HB_LINES.map(([k,label])=>{const g=by[k]||{}; return `<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-top:8px;"><label for="hbT_${k}" style="font-size:0.88em;">${label}<div class="muted" style="font-size:0.86em;">averaging ${fmt(g.average||0)}</div></label><input id="hbT_${k}" type="number" min="0" step="10" class="fin-in" style="width:110px;" value="${g.target==null?'':g.target}" oninput="sumTargets()"></div>`;}).join('')}
+            <div style="text-align:right;margin-top:10px;font-size:0.92em;">Total <strong id="hbTSum"></strong></div>
+            <div style="display:flex;gap:10px;margin-top:14px;"><button class="btn2 primary" onclick="saveTargets()">Save</button><button class="btn2" onclick="closeModal()">Cancel</button><span id="hbTMsg" class="muted" style="align-self:center;font-size:0.85em;"></span></div>`);
+        sumTargets();
+    }
+    function sumTargets() {
+        document.getElementById('hbTSum').textContent = fmt(HB_LINES.reduce((a,[k])=>a+(parseFloat(document.getElementById('hbT_'+k).value)||0),0));
+    }
+    async function saveTargets() {
+        const targets={};
+        HB_LINES.forEach(([k])=>{ const v=document.getElementById('hbT_'+k).value; targets[k]=v===''?null:parseFloat(v); });
+        try {
+            const r=await fetch('/api/finance/household-budget/targets',{method:'PUT',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({targets})});
+            if(!r.ok) throw new Error((await r.json()).error||'Could not save');
+            closeModal(); loadHouseholdBudget();
+        } catch(e) { document.getElementById('hbTMsg').textContent=e.message; }
+    }
+
     /* ---- debt payoff plan ---- */
     let PLAN = null;
     function renderDebtPlan(d) {

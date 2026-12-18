@@ -113,7 +113,7 @@ def purge_user_record(db, user):
     from models import (PaperTrade, TradingSOP, Notification, ThreadVote, ThreadReply,
                         DiscussionThread, CopyTradingFollow, FinanceAccount, Debt,
                         IncomeSource, IncomeEvent, RecurringBill, BudgetCategory,
-                        SpendTransaction, RecurringDecision, CreditScore, TaxDocument,
+                        EverydayTarget, SpendTransaction, RecurringDecision, CreditScore, TaxDocument,
                         AIInsight,
                         PlaidItem, PlaidAccount, PlaidDeposit, TaxProfile,
                         Household, HouseholdMember, Entity)
@@ -134,6 +134,7 @@ def purge_user_record(db, user):
         ThreadReply,        # -> discussion_threads
         DiscussionThread,
         BudgetCategory,
+        EverydayTarget,
         TaxDocument,
         IncomeSource,
         Debt,

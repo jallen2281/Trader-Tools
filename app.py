@@ -21,6 +21,7 @@ from tax_analyzer import TaxAnalyzer
 import recurring_detector
 import credit as credit_lib
 import debt_planner
+import household_budget
 from config import Config
 from datetime import datetime, timedelta, date
 import json
@@ -34,7 +35,7 @@ import os
 
 # Phase 2: Database and Authentication
 try:
-    from models import db, User, Watchlist, Alert, Portfolio, Transaction, OptionsPosition, AnalysisHistory, MLPattern, MLPrediction, PortfolioSnapshot, PortfolioAccount, Dividend, DiscussionThread, ThreadReply, ThreadVote, CopyTradingFollow, Notification, PaperTrade, TradingSOP, Group, FinanceAccount, Debt, AIInsight, IncomeSource, IncomeEvent, RecurringBill, BudgetCategory, SpendTransaction, RecurringDecision, CreditScore, PlaidItem, PlaidAccount, PlaidDeposit, TaxDocument, TaxProfile, Household, HouseholdMember, Entity, MileageLog
+    from models import db, User, Watchlist, Alert, Portfolio, Transaction, OptionsPosition, AnalysisHistory, MLPattern, MLPrediction, PortfolioSnapshot, PortfolioAccount, Dividend, DiscussionThread, ThreadReply, ThreadVote, CopyTradingFollow, Notification, PaperTrade, TradingSOP, Group, FinanceAccount, Debt, AIInsight, IncomeSource, IncomeEvent, RecurringBill, BudgetCategory, EverydayTarget, SpendTransaction, RecurringDecision, CreditScore, PlaidItem, PlaidAccount, PlaidDeposit, TaxDocument, TaxProfile, Household, HouseholdMember, Entity, MileageLog
     from db_config import init_database
     from auth import init_auth, get_auth_routes, require_api_auth
     from monitoring_service import init_monitoring_service, get_monitoring_service
@@ -1370,6 +1371,18 @@ def _looks_like_account_transfer(text):
     return any(w in (text or '').lower() for w in ACCOUNT_TRANSFER_WORDS)
 
 
+def _looks_like_balance_transfer(text):
+    """A balance moved from one card to another: the same debt at a new address.
+
+    Plaid calls it a LOAN_PAYMENT, which maps to 'debt', so a $14,150 transfer would read as
+    $14,150 of spending in one month. Pairing cannot be relied on to catch it, because the
+    old card is often credited a week or two after the new one is charged and
+    TRANSFER_PAIR_DAYS is four. The FEE is excluded: that is money actually spent.
+    """
+    t = (text or '').lower()
+    return 'balance transfer' in t and 'fee' not in t
+
+
 SPEND_CATEGORY_RULES = [
     # Money moving, not money spent -- see NON_SPEND_CATEGORIES. Deliberately ahead of the
     # card rules: 'AMEX EPAYMENT' is a payment TOWARD a card, and the purchases it settles
@@ -1446,6 +1459,10 @@ CSV_DATE_FORMATS = ('%Y-%m-%d', '%m/%d/%Y', '%m/%d/%y', '%Y/%m/%d', '%d-%b-%Y', 
 
 def _guess_spend_category(text):
     t = (text or '').lower()
+    # Ahead of the rules, because the first of them claims anything containing 'transfer'
+    # and would file the fee as money that merely moved.
+    if 'balance transfer' in t and 'fee' in t:
+        return 'debt'
     for cat, keys in SPEND_CATEGORY_RULES:
         if any(k in t for k in keys):
             return cat
@@ -1567,23 +1584,20 @@ def _spend_actuals(user_id, start, end, detail=False):
     return (out, spread) if detail else out
 
 
-def _spend_items(user_id, start, end):
-    """The same spending _spend_actuals totals, but one (merchant, category, amount)
-    at a time.
+def _spend_rows(user_id, start, end):
+    """(transaction, amount, first-of-month) for everything that counts as spending.
 
-    Needed because an average can be destroyed by a single row, and a total cannot tell
-    you that. Mirrors _spend_actuals exactly -- transfers excluded, a spread purchase
-    contributing its monthly shares rather than its face value -- so anything measured
-    here adds up to what the budget shows.
+    Mirrors _spend_actuals exactly -- transfers excluded, a spread purchase contributing
+    its monthly shares rather than its face value -- so anything measured here adds up to
+    what the budget shows.
     """
     for t in SpendTransaction.query.filter(
             _visible(SpendTransaction, user_id),
             SpendTransaction.posted_at >= start,
             SpendTransaction.posted_at <= end).all():
-        c = t.category or 'other'
-        if c in NON_SPEND_CATEGORIES or (t.spread_months or 1) > 1:
+        if (t.category or 'other') in NON_SPEND_CATEGORIES or (t.spread_months or 1) > 1:
             continue
-        yield (t.merchant or t.description or ''), c, float(t.amount or 0)
+        yield t, float(t.amount or 0), date(t.posted_at.year, t.posted_at.month, 1)
 
     reach = timedelta(days=31 * (MAX_SPREAD_MONTHS + 1))
     for t in SpendTransaction.query.filter(
@@ -1591,15 +1605,25 @@ def _spend_items(user_id, start, end):
             SpendTransaction.spread_months > 1,
             SpendTransaction.posted_at >= start - reach,
             SpendTransaction.posted_at <= end + reach).all():
-        c = t.category or 'other'
-        if c in NON_SPEND_CATEGORIES:
+        if (t.category or 'other') in NON_SPEND_CATEGORIES:
             continue
         m = date(start.year, start.month, 1)
         while m <= end:
             share = t.spread_share(m)
             if share:
-                yield (t.merchant or t.description or ''), c, share
+                yield t, share, m
             m = date(m.year + (m.month // 12), m.month % 12 + 1, 1)
+
+
+def _spend_items(user_id, start, end):
+    """The same spending _spend_actuals totals, but one (merchant, category, amount)
+    at a time.
+
+    Needed because an average can be destroyed by a single row, and a total cannot tell
+    you that.
+    """
+    for t, amount, _month in _spend_rows(user_id, start, end):
+        yield (t.merchant or t.description or ''), (t.category or 'other'), amount
 
 
 def _apply_spend_fields(x, d):
@@ -5278,7 +5302,8 @@ def _plaid_sync_item(item, client=None, backfill=False):
             # Only the card-payment wordings get this precedence; the general transfer
             # words stay in the ordinary rule order, where they cannot promote a payment
             # to a person into an internal transfer.
-            if _looks_like_card_payment(text) or _looks_like_account_transfer(text):
+            if (_looks_like_card_payment(text) or _looks_like_account_transfer(text)
+                    or _looks_like_balance_transfer(text)):
                 cat = 'transfer'
             else:
                 cat = _resolve_category(pc.category_for(txn), text)
@@ -6763,12 +6788,8 @@ def finance_delete_credit_score(sid):
     return jsonify({'success': True})
 
 
-def _debt_plan(user_id, extra_monthly=None, start=None):
-    """Payoff simulation for this user's debts, both strategies.
-
-    `extra_monthly` defaults to whatever the user last chose, so the overview and the AI
-    briefing describe the plan they are actually on rather than a hypothetical one.
-    """
+def _debt_plan_rows(user_id):
+    """Every debt with a balance, shaped for debt_planner."""
     debts = []
     for d in Debt.query.filter(_visible(Debt, user_id)).all():
         if float(d.balance or 0) <= 0:
@@ -6788,6 +6809,16 @@ def _debt_plan(user_id, extra_monthly=None, start=None):
         elif row.get('promo_ends_on') and row.get('apr_after_promo') is not None:
             row['apr_after_promo'] = row['promo_ends_on'] = None
         debts.append(row)
+    return debts
+
+
+def _debt_plan(user_id, extra_monthly=None, start=None):
+    """Payoff simulation for this user's debts, both strategies.
+
+    `extra_monthly` defaults to whatever the user last chose, so the overview and the AI
+    briefing describe the plan they are actually on rather than a hypothetical one.
+    """
+    debts = _debt_plan_rows(user_id)
     if extra_monthly is None:
         prof = TaxProfile.query.filter_by(user_id=user_id).first()
         extra_monthly = float(getattr(prof, 'debt_extra_monthly', 0) or 0) if prof else 0.0
@@ -6838,6 +6869,234 @@ def finance_set_debt_extra():
     prof.debt_extra_monthly = extra
     db.session.commit()
     return jsonify({'success': True, 'extra_monthly': extra})
+
+
+# ===================== MONTHLY BUDGET: is there any money for the payoff plan? ============
+# Paychecks are averaged over this long. Three months holds six or seven of them, enough to
+# absorb a short week without remembering last year's rate.
+PAY_LOOKBACK_DAYS = 92
+BUDGET_AVERAGE_MONTHS = 3
+
+
+def _add_month(first, n):
+    idx = first.year * 12 + first.month - 1 + n
+    return date(idx // 12, idx % 12 + 1, 1)
+
+
+def _take_home(user_id, today):
+    """Monthly take-home per scheduled income, measured from deposits where possible.
+
+    Irregular income is reported beside the total and never inside it. A commission that
+    might arrive cannot pay a mortgage that will.
+    """
+    srcs = IncomeSource.query.filter(_visible(IncomeSource, user_id),
+                                     IncomeSource.active.is_(True)).all()
+    nets = _net_paycheck_estimates(user_id, srcs)
+    since = today - timedelta(days=PAY_LOOKBACK_DAYS)
+    rows, irregular = [], 0.0
+    for x in srcs:
+        if x.irregular:
+            irregular += x.net_monthly()
+            continue
+        periods = IncomeSource.PAY_PERIODS.get(x.pay_frequency, 26)
+        landed = [d.amount for d in PlaidDeposit.query.filter(
+            PlaidDeposit.user_id == x.user_id, PlaidDeposit.income_source_id == x.id,
+            PlaidDeposit.kind == 'income', PlaidDeposit.settles_deposit_id.is_(None),
+            PlaidDeposit.posted_at > since, PlaidDeposit.posted_at <= today).all()]
+        monthly = household_budget.measured_pay(landed, periods, PAY_LOOKBACK_DAYS)
+        basis = 'average of the last %d paychecks' % len(landed)
+        if monthly is None:
+            monthly = round((nets.get(x.id) or {}).get('net', 0.0) * periods / 12.0, 2)
+            basis = 'estimated'
+        if monthly > 0:
+            rows.append({'name': x.name, 'monthly': monthly, 'basis': basis})
+    return rows, round(irregular, 2)
+
+
+def _card_months(user_id, today, months=4):
+    """How much each connected card's balance moved, month by month.
+
+    Everything charged less everything credited, whatever either is filed as. Reading the
+    categories instead would depend on every payment having been recognised as one, and the
+    point of this figure is to be the check that does not. Interest counts, because the
+    balance does not care why it went up.
+    """
+    cards = {d.id: d for d in Debt.query.filter(_visible(Debt, user_id),
+                                                Debt.type == 'credit_card').all()}
+    feeds = {}
+    for pa in PlaidAccount.query.filter(
+            PlaidAccount.user_id.in_(_visible_user_ids(user_id))).all():
+        if pa.linked_debt_id in cards:
+            feeds[pa.account_id] = pa.linked_debt_id
+    first = date(today.year, today.month, 1)
+    starts = [_add_month(first, -i) for i in range(months - 1, -1, -1)]
+    moved = {m: {} for m in starts}
+    if feeds:
+        for model, sign in ((SpendTransaction, 1), (PlaidDeposit, -1)):
+            for r in model.query.filter(model.plaid_account_id.in_(list(feeds)),
+                                        model.posted_at >= starts[0],
+                                        model.posted_at <= today).all():
+                m = moved[date(r.posted_at.year, r.posted_at.month, 1)]
+                did = feeds[r.plaid_account_id]
+                m[did] = m.get(did, 0.0) + sign * float(r.amount or 0)
+    out = [{'month': m.strftime('%Y-%m'), 'so_far': m == first,
+            'change': round(sum(v.values()), 2),
+            'cards': sorted(({'name': cards[i].name, 'change': round(a, 2)}
+                             for i, a in v.items() if abs(a) >= 1),
+                            key=lambda r: -r['change'])}
+           for m, v in moved.items()] if feeds else []
+    untracked = sorted(d.name for i, d in cards.items()
+                       if i not in feeds.values() and float(d.balance or 0) > 0)
+    return out, untracked
+
+
+def _household_budget(user_id, month=None, adjust=0.0, today=None):
+    """Take-home, bills, everyday spending against targets, and what is left for the cards."""
+    today = today or date.today()
+    start, end = _month_bounds(month)
+    this_month = date(today.year, today.month, 1)
+    current = start == this_month
+    elapsed = today.day / float(end.day) if current else 1.0
+
+    cards = {d.id for d in Debt.query.filter(_visible(Debt, user_id),
+                                             Debt.type == 'credit_card').all()}
+    # A card's own payment bill is not a cost. The plan's whole output is the card payment,
+    # and the purchases behind it are counted when they are made. One-time bills have no
+    # monthly share, so matching them would drop the purchase from both sides of the plan.
+    bills = [b for b in RecurringBill.query.filter(_visible(RecurringBill, user_id),
+                                                   RecurringBill.active.is_(True),
+                                                   RecurringBill.frequency != 'one_time').all()
+             if b.linked_debt_id not in cards]
+    match = [{'name': b.name, 'payee': b.payee, 'amount': b.amount} for b in bills]
+    bill_rows = sorted(({'name': b.name, 'monthly': b.monthly_amount(),
+                         'frequency': b.frequency, 'on_card': bool(b.paid_by_debt_id)}
+                        for b in bills if b.monthly_amount() > 0),
+                       key=lambda r: -r['monthly'])
+    bills_monthly = round(sum(r['monthly'] for r in bill_rows), 2)
+
+    def _shape(t, amount):
+        return ((t.merchant or t.description or ''), t.category or 'other', amount,
+                bool(t.to_debt_id))
+
+    actual = household_budget.split_everyday(
+        [_shape(t, a) for t, a, _m in _spend_rows(user_id, start, end)], match)
+
+    # The average covers complete months only, and only ones the ledger was there for.
+    opened = db.session.query(db.func.min(SpendTransaction.posted_at)).filter(
+        _visible(SpendTransaction, user_id)).scalar()
+    full = [m for m in (_add_month(this_month, -i) for i in range(1, BUDGET_AVERAGE_MONTHS + 1))
+            if opened and m >= opened]
+    recent = list(_spend_rows(user_id, _add_month(this_month, -BUDGET_AVERAGE_MONTHS), today))
+    # One capital purchase destroys a mean; see _variable_daily_burn for the threshold.
+    outlier_at = max(bills_monthly, VARIABLE_SPEND_OUTLIER_FLOOR)
+    typical, oneoffs = [], 0.0
+    for t, a, m in recent:
+        if m not in full:
+            continue
+        row = _shape(t, a)
+        if a >= outlier_at and household_budget.group_for(row[1]) and not row[3]:
+            oneoffs += a
+            continue
+        typical.append(row)
+    totals = household_budget.split_everyday(typical, match)
+    average = {g: round(v / len(full), 2) for g, v in totals.items()} if full else dict(actual)
+
+    undeclared = household_budget.undeclared_costs(
+        [(m, *_shape(t, a)) for t, a, m in recent], match)
+    undeclared_monthly = round(sum(r['monthly'] for r in undeclared), 2)
+
+    targets = {r.group_key: float(r.monthly_target or 0)
+               for r in EverydayTarget.query.filter_by(user_id=user_id).all()}
+    groups = []
+    for key, label in household_budget.EVERYDAY_GROUPS:
+        tgt, avg, act = targets.get(key), average.get(key, 0.0), actual.get(key, 0.0)
+        if tgt is None and not avg and not act:
+            continue
+        groups.append({'key': key, 'label': label, 'target': tgt, 'average': avg,
+                       'actual': act, 'planned': tgt if tgt is not None else max(avg, 0.0),
+                       'status': household_budget.group_status(tgt, act, elapsed)})
+    planned = round(sum(g['planned'] for g in groups), 2)
+
+    income_rows, irregular = _take_home(user_id, today)
+    income = round(sum(r['monthly'] for r in income_rows), 2)
+    card_rows = [r for r in _debt_plan_rows(user_id) if r['id'] in cards]
+    interest = sum(d.monthly_interest() for d in Debt.query.filter(
+        Debt.id.in_([r['id'] for r in card_rows])).all()) if card_rows else 0.0
+    months, untracked = _card_months(user_id, today)
+    return {
+        'month': start.strftime('%Y-%m'), 'current': current, 'elapsed': round(elapsed, 3),
+        'income': {'total': income, 'sources': income_rows, 'irregular_monthly': irregular},
+        'bills': {'total': bills_monthly, 'rows': bill_rows,
+                  'undeclared': undeclared, 'undeclared_total': undeclared_monthly},
+        'everyday': {'groups': groups, 'has_targets': bool(targets), 'planned': planned,
+                     'actual': round(sum(actual.values()), 2),
+                     'average': round(sum(average.values()), 2),
+                     'average_months': len(full), 'excluded_oneoffs': round(oneoffs, 2)},
+        'cards': {'balance': round(sum(r['balance'] for r in card_rows), 2),
+                  'months': months, 'untracked': untracked},
+        'adjust': round(adjust, 2),
+        **household_budget.build(income, bills_monthly, undeclared_monthly, planned,
+                                 card_rows, interest, adjust, start=today),
+    }
+
+
+@app.route('/api/finance/household-budget', methods=['GET'])
+@require_api_auth
+def finance_household_budget():
+    """The monthly budget. `adjust` tries out a change of so much a month, unsaved."""
+    uid = _get_current_user_id()
+    if not uid:
+        return jsonify({'error': 'Authentication required'}), 401
+    try:
+        adjust = float(request.args.get('adjust') or 0)
+    except (TypeError, ValueError):
+        adjust = float('nan')
+    if not abs(adjust) <= 1e6:              # also refuses nan
+        return jsonify({'error': 'adjust must be a number'}), 400
+    return jsonify(_household_budget(uid, request.args.get('month'), adjust))
+
+
+@app.route('/api/finance/household-budget/targets', methods=['PUT'])
+@require_api_auth
+def finance_set_everyday_targets():
+    """Set everyday targets: {"targets": {"food": 150, "farm": null}}. null clears one.
+
+    Validated in full before anything is written, so a bad line cannot leave half a plan.
+    """
+    uid = _get_current_user_id()
+    if not uid:
+        return jsonify({'error': 'Authentication required'}), 401
+    raw = (request.get_json(silent=True) or {}).get('targets')
+    if not isinstance(raw, dict) or not raw:
+        return jsonify({'error': 'targets must map a budget line to an amount'}), 400
+    clean = {}
+    for key, v in raw.items():
+        if key not in household_budget.GROUP_KEYS:
+            return jsonify({'error': 'unknown budget line: %s' % key}), 400
+        if v in (None, ''):
+            clean[key] = None
+            continue
+        try:
+            n = float(v)
+        except (TypeError, ValueError):
+            n = -1.0
+        if not 0 <= n <= 1e6:
+            return jsonify({'error': '%s must be zero or more' % key}), 400
+        clean[key] = round(n, 2)
+    have = {r.group_key: r for r in EverydayTarget.query.filter_by(user_id=uid).all()}
+    for key, v in clean.items():
+        row = have.get(key)
+        if v is None:
+            if row:
+                db.session.delete(row)
+        elif row:
+            row.monthly_target = v
+        else:
+            db.session.add(EverydayTarget(user_id=uid, group_key=key, monthly_target=v))
+    db.session.commit()
+    return jsonify({'success': True, 'targets': {
+        r.group_key: float(r.monthly_target or 0)
+        for r in EverydayTarget.query.filter_by(user_id=uid).all()}})
 
 
 @app.route('/api/finance/cashflow', methods=['GET'])

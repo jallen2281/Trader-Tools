@@ -57,6 +57,7 @@ SUITES = [
     ('debt_api', 'bill-to-debt link, dedupe, and the payoff endpoints'),
     ('debt_fees', 'itemised debt fees and the effective rate they imply'),
     ('debt_promo', 'a 0% promo ends: the rate today, the outlook, and the payoff plan'),
+    ('household_budget', 'take-home less bills less everyday: what is left for the cards'),
     ('bill_paid_by_card', 'a bill charged to a credit card rather than a bank account'),
     ('transfers', 'money moved between accounts, kept out of spending totals'),
     ('csv_card_import', 'a CSV export attributed to the card it came from'),
@@ -102,6 +103,7 @@ SUITES = [
     ('nonquotable', 'placeholder holdings (the 401k lump) are never sent to Yahoo'),
     ('ui_render', 'pages render and controls are wired'),
     ('budget_render', 'what the Budget card actually renders (runs under node)'),
+    ('household_budget_render', 'what the Monthly budget card renders (runs under node)'),
     ('link_options', 'what the account-link dropdown offers (runs under node)'),
 ]
 
