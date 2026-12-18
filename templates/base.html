@@ -15,16 +15,20 @@
     <link rel="stylesheet" href="/static/styles.css">
     <style>
         /* ===== Unified app shell ===== */
+        :root { --topnav-h: 56px; }   /* anything that sits below the bar measures from this */
         body { background: var(--bg-secondary); min-height: 100vh; }
         .app-topnav {
             display: flex; align-items: center; gap: 16px;
-            padding: 0 20px; height: 56px;
+            padding: 0 20px; height: var(--topnav-h); box-sizing: border-box;
             background: var(--card-bg); border-bottom: 1px solid var(--border);
             position: sticky; top: 0; z-index: 1000; box-shadow: var(--shadow);
         }
         .app-brand { font-weight: 700; font-size: 1.05em; color: var(--text-primary); text-decoration: none; white-space: nowrap; }
-        .app-navlinks { display: flex; gap: 4px; flex: 1; flex-wrap: wrap; }
-        .app-navlink { padding: 7px 12px; border-radius: 8px; color: var(--text-secondary); text-decoration: none; font-size: 0.92em; font-weight: 500; }
+        /* Never wraps: the bar has a fixed height, so a second line of links would land on
+           the page. What does not fit scrolls sideways instead. */
+        .app-navlinks { display: flex; gap: 4px; flex: 1; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+        .app-navlinks::-webkit-scrollbar { display: none; }
+        .app-navlink { white-space: nowrap; padding: 7px 12px; border-radius: 8px; color: var(--text-secondary); text-decoration: none; font-size: 0.92em; font-weight: 500; }
         .app-navlink:hover { background: var(--bg-tertiary); color: var(--text-primary); }
         .app-navlink.active { background: rgba(99,102,241,0.14); color: #6366f1; }
         .app-navactions { display: flex; align-items: center; gap: 8px; }
@@ -37,9 +41,21 @@
         /* Only cap + center width when there's no sidebar; with a sidebar the
            main content fills the space beside it (no narrow column). */
         .app-main:only-child { max-width: 1280px; margin-inline: auto; }
+        @media (max-width: 1399px) {
+            .app-topnav { gap: 10px; }
+            .app-navlinks { gap: 1px; }
+            .app-navlink { padding: 7px 7px; font-size: 0.84em; }
+        }
+        /* Too narrow for one row: brand and buttons on top, links on a row of their own. */
+        @media (max-width: 1199px) {
+            :root { --topnav-h: 98px; }
+            .app-topnav { flex-wrap: wrap; align-content: center; gap: 4px 10px; }
+            .app-navlinks { order: 3; flex: 1 0 100%; gap: 4px; }
+            .app-navlink { padding: 8px 10px; font-size: 0.9em; }
+            .app-navactions { margin-left: auto; }
+        }
         @media (max-width: 680px) {
-            .app-topnav { gap: 8px; }
-            .app-navlink { padding: 6px 8px; font-size: 0.85em; }
+            .app-topnav { padding: 0 12px; }
             .app-brand { font-size: 0.95em; }
         }
     </style>
@@ -126,7 +142,11 @@
             // Highlight the active nav link.
             var path = (location.pathname.replace(/\/+$/, '') || '/dashboard');
             document.querySelectorAll('.app-navlink').forEach(function (a) {
-                if (a.getAttribute('href') === path) a.classList.add('active');
+                if (a.getAttribute('href') !== path) return;
+                a.classList.add('active');
+                // On a phone the links scroll sideways; start with this page's in view.
+                var strip = a.parentNode, sb = strip.getBoundingClientRect(), ab = a.getBoundingClientRect();
+                strip.scrollLeft += (ab.left + ab.width / 2) - (sb.left + sb.width / 2);
             });
         })();
     </script>

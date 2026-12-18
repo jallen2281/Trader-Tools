@@ -3,8 +3,19 @@
 
 {% block head %}
 <style>
-    /* Dashboard keeps its watchlist sidebar — make it sticky under the top nav. */
-    .app-body .sidebar { position: sticky; top: 56px; max-height: calc(100vh - 56px); align-self: stretch; }
+    /* Dashboard keeps its watchlist sidebar — make it sticky under the top nav. Wide
+       screens only: below this styles.css makes it a drawer, and sticky would pin it open
+       and leave the page a sliver beside it. */
+    @media (min-width: 1025px) {
+        .app-body .sidebar { position: sticky; top: var(--topnav-h); max-height: calc(100vh - var(--topnav-h)); align-self: stretch; }
+    }
+    /* The drawer's button takes the logo's place instead of sitting on top of it. */
+    @media (max-width: 1024px) {
+        .sidebar-toggle { top: 9px; left: 12px; width: 38px; height: 38px; font-size: 1.25em; }
+        .app-brand { margin-left: 46px; }
+        .app-brand img { display: none !important; }
+        .sidebar-header { padding-left: 62px; }
+    }
 </style>
 {% endblock %}
 

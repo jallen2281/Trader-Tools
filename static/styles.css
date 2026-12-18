@@ -1719,6 +1719,12 @@ body {
     padding-bottom: 10px;
 }
 
+/* The tabs do not fit a phone: scroll the strip, not the page. The extra padding keeps
+   the active tab's underline inside it. */
+@media (max-width: 680px) {
+    .news-tabs { overflow-x: auto; padding-bottom: 12px; }
+}
+
 .news-tab {
     padding: 10px 20px;
     background: transparent;
