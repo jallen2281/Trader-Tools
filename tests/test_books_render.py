@@ -263,6 +263,33 @@ check('the annualized rate carries the span it was measured over',
       '$188,139 at this rate, on 139 days of records' in text, text)
 check('the pace verdict still reads as on-pace', '-$198' in text and '(-0.5%)' in text, text)
 
+print('\n--- half a year of take-home is not read as half the income gone missing ---')
+# "actual $59,448 vs proj $153,605" was read as $94k of missing pay. Every cheque was there:
+# one figure was take-home since June, the other a full year before tax.
+sp1 = span(94759.39, days=190, frm='2026-06-12', through='2026-12-18')
+sp1['one_off'] = 18750.00
+html, text = render({'year': 2026, 'entities': [
+    book('Personal finance', eid=2, income=153605.16, actual=59447.87,
+         expenses=94759.39, annualized=164768.00, sp=sp1,
+         measured=0.0, planned_projected=153605.16, comparable=True,
+         expected_to_date=59850.20, actual_to_date=59447.87, variance=-402.33,
+         variance_pct=-0.7, expected_basis='net', planned_net_projected=118724.58,
+         partial_history=True, measured_from='2026-06-10', records_through='2026-12-10')]})
+check('the yearly figure says it is before tax', 'proj $153,605 before tax' in text, text)
+check('and the row says earlier income was never recorded',
+      'income before 2026-06-10 is not in these records' in text, text)
+check('a one-time purchase is named beside the rate',
+      '$18,750 of that is one-time, counted once' in text, text)
+check('and the projected net says which money it is', 'projected, after tax' in text, text)
+html, text = render({'year': 2026, 'entities': [
+    book('Side gig', eid=3, income=20000.00, actual=18000.00, expenses=1000.00,
+         annualized=1204.00, planned_projected=20000.00, comparable=True,
+         expected_to_date=16600.00, actual_to_date=18000.00,
+         variance=1400.00, variance_pct=8.4, expected_basis='gross')]})
+check('a gross-basis book claims none of it',
+      'before tax' not in body(text) and 'after tax' not in body(text)
+      and 'one-time' not in body(text), body(text))
+
 print('\n--- a ledger too short to carry a rate says so instead of inventing one ---')
 html, text = render({'year': 2026, 'entities': [
     book('New books', eid=9, income=0.0, actual=0.0, expenses=940.00, annualized=None,
@@ -322,8 +349,9 @@ check('that moving money is not spending it',
       'money moved between your own accounts is not spending' in text, text)
 check('that the rate is measured over the records',
       'reaches back only as far as the bank feed does' in text, text)
-check('and that a one-off inside a short span inflates it',
-      'projected as though it recurred' in text, text)
+check('that one large purchase is counted once, and smaller yearly bills are not',
+      'is counted once instead of projected' in text
+      and 'a smaller yearly bill is still stretched by the rate' in text, text)
 
 print('\n--- one stale period is worded in the singular ---')
 html, text = render({'year': 2026, 'entities': [

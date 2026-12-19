@@ -196,6 +196,32 @@ with A.app.app_context():
     check('the elapsed-year denominator would have understated it four-fold',
           ev['annualized'] > 4 * 2000.0, ev['annualized'])
 
+    print('\n--- one large purchase is counted once, not projected into a habit ---')
+    # A $18,750 travel trailer in a 190-day ledger was annualized to $36,020 of trailers.
+    def spent(amount, when, what):
+        return type('T', (), {'amount': amount, 'posted_at': when, 'description': what,
+                              'merchant': None})()
+    rent = [spent(3000.00, date(CUR, m, 1), 'UWM') for m in (6, 7, 8, 9, 10, 11)]
+    trailer = spent(18750.00, date(CUR, 8, 31), 'WITHDRAWAL 08/31 - Travel Trailer')
+    plain = A._expense_view(rent, CUR, today=date(CUR, 12, 31))
+    big = A._expense_view(rent + [trailer], CUR, today=date(CUR, 12, 31))
+    check('the total still includes it', near(big['total'], 36750.00), big['total'])
+    check('it is named as a one-off', near(big['one_off'], 18750.00), big)
+    check('and adds its own price to the year, no more',
+          near(big['annualized'] - plain['annualized'], 18750.00),
+          (plain['annualized'], big['annualized']))
+    check('a large bill that repeats still carries the rate',
+          near(A._expense_view([spent(6000.00, date(CUR, m, 1), 'BIG LOAN') for m in (6, 7, 8, 9)],
+                               CUR, today=date(CUR, 12, 31))['one_off'], 0.0))
+    check('a small purchase is not a one-off, however large its share of small books',
+          near(A._expense_view([spent(900.00, date(CUR, 6, 1), 'Tractor part'),
+                                spent(100.00, date(CUR, 9, 1), 'Feed')],
+                               CUR, today=date(CUR, 12, 31))['one_off'], 0.0))
+    check('nor is a large row that is routine against the whole ledger',
+          near(A._expense_view(rent + [spent(70000.00, date(CUR, 7, 2), 'House deposit'),
+                                       spent(5500.00, date(CUR, 8, 2), 'Roof patch')],
+                               CUR, today=date(CUR, 12, 31))['one_off'], 70000.00))
+
     print('\n--- a window too short to carry a rate does not get one ---')
     thin = A._expense_view([
         type('T', (), {'amount': 900.00, 'posted_at': TODAY - timedelta(days=3)})(),

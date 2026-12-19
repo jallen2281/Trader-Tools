@@ -318,6 +318,22 @@ with A.app.app_context():
                1500.00 * hrep['expense_span']['days_in_year']
                / hrep['expense_span']['days_covered'], 1.0),
           (hrep['expenses_annualized'], hrep['expense_span']))
+    # Spending is paid out of take-home. Setting it against gross pay showed a projected net
+    # $35k better than the same household's own take-home could support.
+    hnet = A._entity_report(ME, home.id, CUR, nets={s.id: {'net_annual': 1000.0} for s in
+                                                    IncomeSource.query.filter_by(entity_id=home.id).all()})
+    hp = hnet['income_pace']
+    check('the projected net is built on take-home, not gross',
+          near(hnet['income_projected_net'], hp['planned_net_projected'] + hp['measured'])
+          and near(hnet['net_projected'],
+                   hnet['income_projected_net'] - hnet['expenses_annualized']),
+          (hnet['income_projected_net'], hnet['net_projected'], hnet['expenses_annualized']))
+    check('which is lower than the gross projection it used to use',
+          hnet['income_projected_net'] < hnet['income_projected'],
+          (hnet['income_projected_net'], hnet['income_projected']))
+    check('while a book measured from its own receipts keeps them in full',
+          near(rep['income_projected_net'], rep['income_projected']),
+          (rep['income_projected_net'], rep['income_projected']))
     check('and the pace detail travels with the row', 'comparable' in (rep['income_pace'] or {}),
           rep.get('income_pace'))
     fut = A._entity_report(ME, farm.id, CUR + 4)

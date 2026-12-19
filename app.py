@@ -2534,6 +2534,38 @@ def _income_view(srcs, yr, today=None, nets=None):
 # window, below which "at this rate" is arithmetic rather than information.
 ANNUALIZE_MIN_DAYS = 45
 
+# A purchase has to clear both of these to be treated as a one-off. The share alone would
+# catch ordinary rows on a small set of books, where any single bill is a tenth of the
+# total; the floor alone would catch a routine bill on a large one.
+ONE_OFF_MIN_AMOUNT = 5000.0
+ONE_OFF_MIN_SHARE = 0.10
+
+
+def _one_off_total(rows, total):
+    """How much of this spending was single large purchases with nothing like them nearby.
+
+    A $18,750 travel trailer inside a 190-day ledger was projected as $36,020 of trailers a
+    year. A row counts as a one-off only when it is large in dollars, large against the
+    books, and no other row from the same payee is even half its size -- so a mortgage or a
+    quarterly tax bill, however large, still carries the rate.
+    """
+    def payee(t):
+        return recurring_detector.merchant_key(
+            getattr(t, 'merchant', None) or getattr(t, 'description', None) or '')
+
+    found = 0.0
+    for t in rows:
+        amt = float(t.amount or 0)
+        if amt < ONE_OFF_MIN_AMOUNT or amt < total * ONE_OFF_MIN_SHARE:
+            continue
+        key = payee(t)
+        # An unnamed row cannot be shown to be unique, so it is left in the rate.
+        if not key or any(o is not t and payee(o) == key and float(o.amount or 0) >= amt / 2.0
+                          for o in rows):
+            continue
+        found += amt
+    return round(found, 2)
+
 
 def _expense_view(rows, yr, today=None):
     """What was actually spent, and where that lands by December at the same rate.
@@ -2548,9 +2580,10 @@ def _expense_view(rows, yr, today=None):
 
     Returns None for `annualized` rather than a number when the span is too short to carry
     one, because a wrong rate is worse than an absent one -- but zero spending annualizes
-    to zero, which is knowledge, not an absence of it. A one-off inside a short window (a
-    vehicle, a roof) is annualized as though it recurred, which is why the span travels
-    with the figure instead of leaving a reader to assume it covers the year.
+    to zero, which is knowledge, not an absence of it. A large one-off (a vehicle, a roof)
+    is counted once rather than annualized, see _one_off_total, and reported as `one_off`
+    so the figure can be followed. Yearly bills below that size are still stretched by the
+    rate, which is why the span travels with it.
     """
     today = today or date.today()
     jan1, dec31 = date(yr, 1, 1), date(yr, 12, 31)
@@ -2572,17 +2605,20 @@ def _expense_view(rows, yr, today=None):
     # is an absence of knowledge. Collapsing them blanked the projected net on a book that
     # genuinely has no expenses -- Coldwell Banker, $2,398.15 of commission against no
     # costs, lost its projection to a guard meant for short ledgers.
+    one_off = 0.0
     if frac <= 0:
         annualized = None
     elif not total:
         annualized = 0.0
     elif span >= ANNUALIZE_MIN_DAYS:
-        annualized = round(total * year_days / float(span), 2)
+        one_off = _one_off_total(rows, total)
+        annualized = round((total - one_off) * year_days / float(span) + one_off, 2)
     else:
         annualized = None
     return {
         'total': total,
         'annualized': annualized,
+        'one_off': one_off,
         'covered_from': first.isoformat() if first else None,
         'covered_through': last.isoformat() if last else None,
         'days_covered': span,
@@ -2649,6 +2685,11 @@ def _entity_report(user_id, entity_id, year=None, nets=None):
         nets = _net_paycheck_estimates(user_id) if srcs else {}
     inc = _income_view(srcs, yr, nets=nets)
     income = inc['projected']
+    # What the projection leaves to spend. Salaries are priced as take-home, because the
+    # spending beside it was paid out of take-home: the gross figure less spending read as
+    # $35k better than the household could have done. A source measured from its own
+    # receipts has no separate estimate and goes in as received.
+    income_net = round(inc['planned_net_projected'] + inc['measured'], 2)
 
     # Expenses are already actuals, so the only figure missing for a like-for-like
     # full-year view is where they land by December at the same rate -- measured over the
@@ -2670,6 +2711,7 @@ def _entity_report(user_id, entity_id, year=None, nets=None):
         # measures rather than left to be inferred.
         'income': income,
         'income_projected': income,
+        'income_projected_net': income_net,
         'income_actual': inc['actual'],
         'income_pace': inc,
         'expenses': expenses,
@@ -2684,7 +2726,7 @@ def _entity_report(user_id, entity_id, year=None, nets=None):
         # Actual against actual: both sides the same span, which is the comparison the
         # books could not make before.
         'net_actual': round(inc['actual'] - expenses, 2),
-        'net_projected': (round(income - expenses_annualized, 2)
+        'net_projected': (round(income_net - expenses_annualized, 2)
                           if expenses_annualized is not None else None),
         'deductible_receipts': deductible,
         'mileage_miles': miles,

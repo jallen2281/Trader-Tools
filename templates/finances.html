@@ -2372,7 +2372,10 @@ ${t.already_held} already held — history this connection inherited, not re-imp
            would be restating the same number twice. */
         const pace = (r) => {
             const p = r.income_pace || {};
-            const proj = 'proj ' + fmt(r.income_projected != null ? r.income_projected : r.income);
+            /* "before tax" is the difference between a full year of pay and half of it going
+               missing: the bold figure above this is take-home, and nothing else said so. */
+            const proj = 'proj ' + fmt(r.income_projected != null ? r.income_projected : r.income)
+                + (p.expected_basis === 'net' && p.planned_net_projected ? ' before tax' : '');
             const sub = s => `<div class="muted" style="font-size:0.78em;font-weight:400;">${s}</div>`;
             if (!p.comparable) {
                 const why = (p.measured && !p.planned_projected) ? 'measured, not forecast'
@@ -2392,7 +2395,7 @@ ${t.already_held} already held — history this connection inherited, not re-imp
                     : '')
                 + (p.measured_from && p.records_through
                     ? `<br>measured ${esc(p.measured_from)} to ${esc(p.records_through)}${
-                        p.partial_history ? ', the span the records cover' : ''}` : '')
+                        p.partial_history ? `, the span the records cover<br>income before ${esc(p.measured_from)} is not in these records` : ''}` : '')
                 /* The window closes at the last record, so silence since then cannot show
                    up as a shortfall. It still has to show up as something. */
                 + (p.records_stale
@@ -2408,6 +2411,7 @@ ${t.already_held} already held — history this connection inherited, not re-imp
             if (r.expenses_annualized != null && r.expenses_annualized !== r.expenses) {
                 bits.push(`${fmt(r.expenses_annualized)} at this rate`
                     + (sp.days_covered ? `, on ${sp.days_covered} days of records` : ''));
+                if (sp.one_off) bits.push(`${fmt(sp.one_off)} of that is one-time, counted once`);
             } else if (sp.thin) {
                 bits.push(`${sp.days_covered} days of records &mdash; too few to project a year`);
             }
@@ -2419,6 +2423,8 @@ ${t.already_held} already held — history this connection inherited, not re-imp
         };
         const line = (r, muted) => {
             const e = r.entity;
+            const ip = r.income_pace || {};
+            const onNet = ip.expected_basis === 'net' && ip.planned_net_projected;
             const form = e.tax_form ? `<span class="badge b-inv" style="font-size:0.72em;">${esc(e.tax_form)}</span>` : '';
             const act = r.income_actual != null ? r.income_actual : r.income;
             const na = r.net_actual != null ? r.net_actual : r.net;
@@ -2428,7 +2434,7 @@ ${t.already_held} already held — history this connection inherited, not re-imp
                 <td style="text-align:right;white-space:nowrap;"><strong>${fmt(r.expenses)}</strong>${spend(r)}</td>
                 <td style="text-align:right;white-space:nowrap;"><strong class="${na < 0 ? 'neg' : 'pos'}">${fmt(na)}</strong>${
                     r.net_projected != null
-                        ? `<div class="muted" style="font-size:0.78em;font-weight:400;">${fmt(r.net_projected)} projected</div>` : ''}</td>
+                        ? `<div class="muted" style="font-size:0.78em;font-weight:400;">${fmt(r.net_projected)} projected${onNet ? ', after tax' : ''}</div>` : ''}</td>
                 <td style="text-align:right;white-space:nowrap;">${r.mileage_deduction ? fmt(r.mileage_deduction) + `<div class="muted" style="font-size:0.78em;">${r.mileage_miles} mi</div>` : '<span class="muted">&mdash;</span>'}</td>
                 <td style="text-align:right;">${fmt(r.deductible_receipts)}</td>
                 <td style="text-align:right;white-space:nowrap;">${e.id
@@ -2514,8 +2520,9 @@ ${t.already_held} already held — history this connection inherited, not re-imp
             'separately: counting a cheque from checking to savings as an expense charges you for it on the way out ' +
             'and credits you nothing on the way in. <strong>At this rate</strong> is measured over the days the ledger ' +
             'actually covers, which reaches back only as far as the bank feed does &mdash; not over the year so far, ' +
-            'which would divide four months of records by ten months of calendar. One large one-off inside a short ' +
-            'span is still projected as though it recurred, so read it with the number of days beside it.</p>';
+            'which would divide four months of records by ten months of calendar. A single large purchase ' +
+            '($5,000 or more, and a tenth of the total) is counted once instead of projected; a smaller yearly bill ' +
+            'is still stretched by the rate, so read it with the number of days beside it.</p>';
     }
     function openEntity(e) {
         const x = e || {kind:'farm', name:''};
