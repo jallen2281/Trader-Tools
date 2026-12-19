@@ -218,6 +218,59 @@ with app.app_context():
     sync(added=[{**move, 'merchant_name': 'Balcon', 'pending': True}])
     check("Citi's wording for a balance transfer arrives as moved debt", synced('b1')[0] == 'transfer', synced('b1'))
 
+    print('\n--- once that card is connected, and reports its payments as purchases ---')
+    # PayPal sends the card's half as +150.00 "PayPal Cashback Mastercard": a purchase, by
+    # its sign, on top of the checking half already in the ledger.
+    CARD = 'PayPal Cashback Mastercard'
+
+    def connect_card():
+        fresh(due_day=due.day)
+        db.session.add(A.PlaidAccount(user_id=1, item_id=IDS['item'], account_id='ppmc', name=CARD,
+                                      official_name=CARD, mask='8352', type='credit',
+                                      subtype='paypal', linked_debt_id=8))
+        db.session.commit()
+
+    def on_card(tid, amount, name, when):
+        return {**txn(tid, amount, name, when), 'account_id': 'ppmc'}
+
+    def dep(tid):
+        return A.PlaidDeposit.query.filter_by(external_id='plaid:' + tid).first()
+
+    def row(tid):
+        return S.query.filter_by(external_id='plaid:' + tid).first()
+
+    half_card = on_card('c1', 150.0, CARD, due + timedelta(days=2))
+    half_bank = txn('k1', 150.0, 'PAYPAL', due + timedelta(days=3))
+    for order in (('card first', [half_card], [half_bank]), ('bank first', [half_bank], [half_card])):
+        connect_card()
+        sync(added=order[1])
+        sync(added=order[2])
+        check(order[0] + ": the card's half is a payment received, not a purchase",
+              row('c1') is None and dep('c1') is not None and dep('c1').kind == 'card_payment'
+              and float(dep('c1').amount) == 150.0, (row('c1'), dep('c1') and dep('c1').kind))
+        check(order[0] + ': and it claims the checking half as a transfer to the card',
+              synced('k1') == PAID and row('k1').paired_deposit_id == dep('c1').id, synced('k1'))
+        check(order[0] + ': none of it is spending',
+              list(A._spend_rows(1, due - timedelta(days=5), today)) == [],
+              list(A._spend_rows(1, due - timedelta(days=5), today)))
+    sync(added=[on_card('c2', 1245.55, 'CHEVY DEALER TIRES', due + timedelta(days=4)),
+                txn('k2', 60.0, CARD, due + timedelta(days=5))])
+    check('a purchase on that card is still spending',
+          row('c2') is not None and row('c2').category != 'transfer' and dep('c2') is None)
+    check('the card named on the CHECKING side is money going out, so it stays in the ledger',
+          row('k2') is not None and dep('k2') is None)
+    months, _ = A._card_months(1, today)
+    moved = round(sum(c['change'] for m in months for c in m['cards'] if c['name'] == 'PayPal mastercard'), 2)
+    check('the payment brings the card down instead of up', moved == round(1245.55 - 150.0, 2), moved)
+    connect_card()
+    db.session.add(S(user_id=1, posted_at=due + timedelta(days=2), amount=150.0, description=CARD,
+                     category='other', source='plaid', plaid_account_id='ppmc', debt_id=8,
+                     external_id='plaid:c1'))
+    db.session.commit()
+    sync(modified=[half_card])
+    check('one already saved as a purchase is put right when the bank re-sends it',
+          row('c1') is None and dep('c1').kind == 'card_payment')
+
 print('\n' + ('=' * 60))
 if fails:
     print('FAILED (%d):' % len(fails))

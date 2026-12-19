@@ -295,6 +295,26 @@ with app.app_context():
     check('nor does a null minimum zero the payment',
           float(d.min_payment) == 1050.0, d.min_payment)
 
+    # PayPal reported $0 due the day after the payment cleared, on a card owing $8,210.16,
+    # and the payoff plan lost its $150 minimum.
+    liabs = {'liabilities': {'credit': [
+        {'account_id': 'c1', 'aprs': [], 'minimum_payment_amount': 0}]}}
+
+    def pull():
+        A._sync_plaid_liabilities(db.session.get(A.PlaidItem, 1),
+                                  client=FakeClient(liabilities=liabs), token='tok')
+        db.session.commit()
+        return db.session.get(A.Debt, 1)
+    d = pull()
+    check('$0 due while the card still owes means paid for now, so the minimum stays',
+          float(d.min_payment) == 1050.0, d.min_payment)
+    owed, d.balance = d.balance, 0
+    db.session.commit()
+    d = pull()
+    check('on a card that owes nothing it is simply true', float(d.min_payment) == 0.0, d.min_payment)
+    d.balance, d.min_payment = owed, 1050.0
+    db.session.commit()
+
 HOLD = {
     'holdings': [
         {'account_id': 'b1', 'security_id': 's1', 'quantity': 120,

@@ -4107,6 +4107,21 @@ def _classify_deposit(txn, account_type):
     return 'unknown'
 
 
+def _is_payment_to_own_card(txn, card_names):
+    """A payment a card received, reported as though the card had spent it.
+
+    PayPal sends its Mastercard's payments with the sign of a purchase and the card itself
+    as the payee: "PayPal Cashback Mastercard", $150.00. Read literally that is $150 of
+    shopping on top of whatever the card bought, and the checking half it belongs to never
+    finds a match. No shop is named after the card it was paid with, so the whole name
+    matching is enough -- and only on that card's own account, because the same words
+    leaving checking are the other half of the payment.
+    """
+    name = ' '.join((txn.get('name') or '').split()).casefold()
+    return (bool(name) and float(txn.get('amount') or 0) > 0
+            and name in card_names.get(txn.get('account_id'), ()))
+
+
 def _record_deposit(item, txn, acct_types):
     """Store an incoming amount. Never touches SpendTransaction: this is not spending."""
     ext = 'plaid:%s' % txn.get('transaction_id')
@@ -5137,7 +5152,12 @@ def _sync_plaid_liabilities(item, client=None, token=None):
             # Confirmed as well as corrected: the date moves either way.
             d.apr_as_of = today
             changed = True
-        if row['min_payment'] is not None and float(d.min_payment or 0) != row['min_payment']:
+        # $0 due on a card that still owes money means this month's bill is already paid,
+        # not that the card has stopped asking. Taking it literally dropped a $150 minimum
+        # out of the payoff plan the day after the payment cleared.
+        paid_for_now = row['min_payment'] == 0 and float(d.balance or 0) > 0
+        if (row['min_payment'] is not None and not paid_for_now
+                and float(d.min_payment or 0) != row['min_payment']):
             d.min_payment = row['min_payment']
             changed = True
         if changed:
@@ -5384,8 +5404,12 @@ def _plaid_sync_item(item, client=None, backfill=False):
     # both key off PlaidAccount links that the refresh above may have just created.
     extras = _pull_plaid_extras(item, client, token)
     # account_id -> type, so a deposit can be told apart from a card payment as it arrives.
-    acct_types = {a.account_id: (a.type or '') for a in
-                  PlaidAccount.query.filter_by(user_id=item.user_id).all()}
+    plaid_accounts = PlaidAccount.query.filter_by(user_id=item.user_id).all()
+    acct_types = {a.account_id: (a.type or '') for a in plaid_accounts}
+    # account_id -> what the card calls itself, see _is_payment_to_own_card.
+    card_names = {a.account_id: {' '.join(n.split()).casefold()
+                                 for n in (a.name, a.official_name) if n and n.strip()}
+                  for a in plaid_accounts if a.type == 'credit'}
     # account_id -> book, so a new row is filed where its card or account already says.
     acct_books = _account_books(item.user_id)
     unchanged = attributed = 0
@@ -5450,7 +5474,8 @@ def _plaid_sync_item(item, client=None, backfill=False):
             # "DISCOVER CAP ONE" outflows totalling $2,873.51 counted as debt service
             # against purchases that were already counted when the card was used.
             refund = cat not in ('other', 'debt', 'transfer')
-            if pc.is_income(txn) or (amount < 0 and not refund):
+            if (pc.is_income(txn) or (amount < 0 and not refund)
+                    or _is_payment_to_own_card(txn, card_names)):
                 # Recorded, not discarded. See PlaidDeposit: on a credit card these are
                 # card payments, not income, and throwing them away made that impossible
                 # to tell and left the income estimate unverifiable.
