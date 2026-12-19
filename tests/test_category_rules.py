@@ -103,10 +103,13 @@ guess('NELNET LOAN PMT', 'debt')
 check('nor an insurance premium', not A._looks_like_card_payment('STATE FARM INS PYMT'))
 
 print('\n--- a balance transfer is moved debt, and its fee is not ---')
-for d in ('BALANCE TRANSFER', 'Balance Transfer AMERICAN EXPRESS'):
+for d in ('BALANCE TRANSFER', 'Balance Transfer AMERICAN EXPRESS', 'BALCON AUTHORIZATION',
+          'BALCON', 'BAL CON POSTED', 'BALANCE CONSOLIDATION'):
     check('%-34s moves debt' % d, A._looks_like_balance_transfer(d))
     guess(d, 'transfer')
 check('the fee is a real cost', not A._looks_like_balance_transfer('BALANCE TRANSFER FEE'))
+for d in ('EL BALCON RESTAURANT', 'BALCONY RAILING CO', 'BALCON FEE', 'BALANCE BIKES', 'BAL CONTRACTING', ''):
+    check('%-34s does not' % (d or '(blank)'), not A._looks_like_balance_transfer(d))
 guess('BALANCE TRANSFER FEE', 'debt')
 
 print('\n--- a description that names an account outranks Plaid ---')

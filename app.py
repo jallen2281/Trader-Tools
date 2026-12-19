@@ -1378,9 +1378,13 @@ def _looks_like_balance_transfer(text):
     $14,150 of spending in one month. Pairing cannot be relied on to catch it, because the
     old card is often credited a week or two after the new one is charged and
     TRANSFER_PAIR_DAYS is four. The FEE is excluded: that is money actually spent.
+
+    Citi never says "balance transfer". It sends "BALCON AUTHORIZATION", for balance
+    consolidation, and one of those read as $14,599.99 of everyday spending. Only as the
+    first word: "EL BALCON" is somewhere to eat.
     """
-    t = (text or '').lower()
-    return 'balance transfer' in t and 'fee' not in t
+    t = (text or '').lower().strip()
+    return ('balance transfer' in t or bool(re.match(r'bal(ance)? ?con(solidation)?\b', t))) and 'fee' not in t
 
 
 SPEND_CATEGORY_RULES = [
@@ -1461,6 +1465,8 @@ def _guess_spend_category(text):
     t = (text or '').lower()
     # Ahead of the rules, because the first of them claims anything containing 'transfer'
     # and would file the fee as money that merely moved.
+    if _looks_like_balance_transfer(text):
+        return 'transfer'
     if 'balance transfer' in t and 'fee' in t:
         return 'debt'
     for cat, keys in SPEND_CATEGORY_RULES:

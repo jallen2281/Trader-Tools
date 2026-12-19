@@ -214,6 +214,9 @@ with app.app_context():
     db.session.commit()
     sync(modified=[pay])
     check('but a person saying it was spending does', synced('p1') == ('other', None), synced('p1'))
+    move = txn('b1', 14599.99, 'BALCON AUTHORIZATION', today)
+    sync(added=[{**move, 'merchant_name': 'Balcon', 'pending': True}])
+    check("Citi's wording for a balance transfer arrives as moved debt", synced('b1')[0] == 'transfer', synced('b1'))
 
 print('\n' + ('=' * 60))
 if fails:
