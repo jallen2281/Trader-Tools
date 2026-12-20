@@ -2220,6 +2220,12 @@ class SpendTransaction(db.Model):
     # a row that was paired and then put back to spending is never paired again -- and what
     # stops one deposit being claimed by two outflows.
     paired_deposit_id = db.Column(db.Integer, db.ForeignKey('plaid_deposits.id'), index=True)
+    # The card's own row for this same purchase, when a PayPal row repeats it -- see
+    # _file_wallet_repeats. No foreign key: the bank retires a pending row and sends the
+    # posted one under a new id, and a constraint would fail the whole sync over it.
+    # repeat_category is what the row was filed under before, so letting go restores it.
+    repeat_of_id = db.Column(db.Integer, index=True)
+    repeat_category = db.Column(db.String(50))
     # When this payment was taken off the balance of a hand-tracked debt. The marker is
     # what makes it idempotent: a re-sync re-reads the same transaction, and without it
     # every sync would pay the loan down again.
@@ -2292,6 +2298,7 @@ class SpendTransaction(db.Model):
             'tax_document_id': self.tax_document_id,
             'pending': bool(self.pending), 'notes': self.notes,
             'paired_deposit_id': self.paired_deposit_id,
+            'repeat_of_id': self.repeat_of_id,
             'spread_months': int(self.spread_months) if (self.spread_months or 1) > 1 else None,
             'spread_start': self.spread_first_month().strftime('%Y-%m') if (self.spread_months or 1) > 1 else None,
             'spread_end': self.spread_last_month().strftime('%Y-%m') if (self.spread_months or 1) > 1 else None,

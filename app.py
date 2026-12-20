@@ -1647,6 +1647,8 @@ def _apply_spend_fields(x, d):
         x.category = c if c in BUDGET_CATEGORIES else 'other'
         # A person said so. The sync must not quietly undo it on the next update.
         x.category_locked = True
+        if x.category not in NON_SPEND_CATEGORIES:
+            x.repeat_of_id = None       # they say it is a purchase of its own
     if 'amount' in d:
         try:
             x.amount = round(float(d.get('amount') or 0), 2)
@@ -2662,7 +2664,8 @@ def _entity_report(user_id, entity_id, year=None, nets=None):
     # it: a transfer is a real movement, and a reader reconciling these books against a
     # bank statement has to be able to see where the money went.
     spend_rows = [t for t in txns if (t.category or 'other') not in NON_SPEND_CATEGORIES]
-    moved_rows = [t for t in txns if (t.category or 'other') in NON_SPEND_CATEGORIES]
+    moved_rows = [t for t in txns if (t.category or 'other') in NON_SPEND_CATEGORIES
+                  and not t.repeat_of_id]
     by_cat = {}
     for t in spend_rows:
         c = t.category or 'other'
@@ -3196,6 +3199,8 @@ def finance_bulk_file():
             if set_cat and cat:
                 t.category = cat
                 t.category_locked = True
+                if cat not in NON_SPEND_CATEGORIES:
+                    t.repeat_of_id = None
             changed += 1
     if deposit_ids:
         for dep in PlaidDeposit.query.filter(PlaidDeposit.user_id == uid,
@@ -4174,6 +4179,7 @@ def _pair_transfers(user_id, since=None):
         SpendTransaction.user_id == user_id,
         SpendTransaction.plaid_account_id.isnot(None),
         SpendTransaction.paired_deposit_id.is_(None),
+        SpendTransaction.repeat_of_id.is_(None),    # a purchase, not money moving
         SpendTransaction.amount > 0)
     dq = PlaidDeposit.query.filter(PlaidDeposit.user_id == user_id,
                                    PlaidDeposit.kind.in_(('transfer_in', 'card_payment')))
@@ -4213,6 +4219,101 @@ def _pair_transfers(user_id, since=None):
                 out.to_account_id, out.to_debt_id = dest.linked_account_id, None
         pairs += 1
     return pairs
+
+
+# PayPal dates a purchase when it is made; the card that paid posts it up to a long
+# weekend later. The day of slack the other way is for time zones.
+WALLET_REPEAT_EARLY_DAYS, WALLET_REPEAT_LATE_DAYS = 1, 4
+_WALLET_PAYEE = re.compile(r'^\s*payment to\s+', re.I)
+
+
+def _shop_names(t):
+    """What a row calls the shop, in the forms two banks are likely to agree on."""
+    names = {recurring_detector.merchant_key(_WALLET_PAYEE.sub('', x or ''))
+             for x in (t.merchant, t.description)}
+    # "PAYPAL" alone names the go-between, not a shop, and would match anything.
+    return {n for n in names if n and n.split()[0] != 'PAYPAL'}
+
+
+def _file_wallet_repeats(user_id, since=None):
+    """Count a purchase once when PayPal and the card behind it both report it.
+
+    Netflix paid through PayPal with the Amex is one charge of $26.99 that arrives twice:
+    from PayPal, and a day later from Amex. The card's row is the one that counts, because
+    the card is what paid. PayPal's is filed with the transfers, which every spend total
+    already leaves out, and points at the row that replaced it.
+
+    Narrow, because a wrong match hides real spending:
+      - only a row on a PayPal balance account is ever set aside, never the card's,
+      - same shop, same amount to the cent, the card's row a few days later at most,
+      - one card row answers for one PayPal row, the nearest in date,
+      - a row a person has filed, spread or attached a receipt to is left alone.
+    A purchase only PayPal reports -- paid from its balance, or on a card with no feed --
+    has no second row, so it goes on counting.
+
+    Every link is checked again each time. A pending charge is replaced by its posted one
+    under a new id, and sometimes never posts at all; when the card's row is gone and
+    nothing takes its place, the PayPal row goes back to what it was filed under. Returns
+    the number of rows newly set aside.
+    """
+    wallets = {a.account_id for a in PlaidAccount.query.filter_by(
+        user_id=user_id, type='depository', subtype='paypal').all()}
+    if not wallets:
+        return 0
+    q = SpendTransaction.query.filter(SpendTransaction.user_id == user_id,
+                                      SpendTransaction.plaid_account_id.isnot(None),
+                                      SpendTransaction.amount > 0)
+    mine = q.filter(SpendTransaction.plaid_account_id.in_(wallets))
+    if since:
+        mine = mine.filter(db.or_(SpendTransaction.posted_at >= since,
+                                  SpendTransaction.repeat_of_id.isnot(None)))
+    mine = mine.all()
+    if not mine:
+        return 0
+    cards = {t.id: t for t in q.filter(
+        SpendTransaction.plaid_account_id.notin_(wallets),
+        SpendTransaction.posted_at >= min(t.posted_at for t in mine)
+        - timedelta(days=WALLET_REPEAT_EARLY_DAYS)).all()
+        if (t.category or 'other') not in NON_SPEND_CATEGORIES}
+
+    def gap(w, c):
+        days = (c.posted_at - w.posted_at).days
+        if (-WALLET_REPEAT_EARLY_DAYS <= days <= WALLET_REPEAT_LATE_DAYS
+                and round(float(w.amount), 2) == round(float(c.amount), 2)
+                and _shop_names(w) & _shop_names(c)):
+            return abs(days)
+        return None
+
+    def settled(w):
+        return (w.category_locked or w.paired_deposit_id or w.tax_document_id
+                or (w.spread_months or 1) > 1)
+
+    links, loose = {}, []
+    for w in mine:
+        c = cards.get(w.repeat_of_id)
+        if c is not None and c.id not in links and gap(w, c) is not None:
+            links[c.id] = w             # still good, and nobody else may claim that row
+        elif not settled(w) and (w.repeat_of_id or w.category not in NON_SPEND_CATEGORIES):
+            loose.append(w)
+    by_id, matched, found = {w.id: w for w in loose}, {}, 0
+    for _days, _when, wid, cid in sorted(
+            (gap(w, c), w.posted_at, w.id, c.id) for w in loose for c in cards.values()
+            if c.id not in links and gap(w, c) is not None):
+        if wid not in matched and cid not in links:
+            matched[wid], links[cid] = cid, by_id[wid]
+    for w in loose:
+        if w.id in matched:
+            found += w.repeat_of_id is None
+            w.repeat_of_id = matched[w.id]
+        elif w.repeat_of_id:
+            if w.category in NON_SPEND_CATEGORIES:
+                w.category = w.repeat_category or 'other'
+            w.repeat_of_id = w.repeat_category = None
+    for w in links.values():
+        # Also where a bank update has just refiled a row that was already set aside.
+        if not settled(w) and w.category not in NON_SPEND_CATEGORIES:
+            w.repeat_category, w.category = w.category, 'transfer'
+    return found
 
 
 # How far from its due day a card payment may post and still be taken as that payment.
@@ -5559,6 +5660,13 @@ def _plaid_sync_item(item, client=None, backfill=False):
                                   since=None if backfill else date.today() - timedelta(days=45))
     except Exception as e:
         logger.warning('plaid: linking card payments failed for item %s: %s', item.id, e)
+    # After both, so a row that turned out to be a payment is never taken for a purchase.
+    # Runs whichever bank synced: the card's half usually arrives on another connection.
+    try:
+        _file_wallet_repeats(item.user_id,
+                             since=None if backfill else date.today() - timedelta(days=45))
+    except Exception as e:
+        logger.warning('plaid: filing PayPal repeats failed for item %s: %s', item.id, e)
     # File new income against the source it came from, using what the user has already
     # taught us about each payer. Without this a paycheck arrives every fortnight with no
     # income source and therefore no book, and the whole income side reads as unassigned.
@@ -6563,6 +6671,7 @@ def _detected_recurring(user_id, today=None):
     since = today - timedelta(days=RECURRING_LOOKBACK_DAYS)
     rows = SpendTransaction.query.filter(
         _visible(SpendTransaction, user_id),
+        SpendTransaction.repeat_of_id.is_(None),    # the card's row stands for both
         SpendTransaction.posted_at >= since).all()
     charges = recurring_detector.detect(
         [{'posted_at': t.posted_at, 'amount': float(t.amount or 0),
