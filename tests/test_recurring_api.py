@@ -228,6 +228,38 @@ check('a stopped charge is not counted in the monthly total',
 obs = {o['key']: o for o in me.get('/api/finance/overview').get_json()['observations']}
 check('the overview mentions it too', 'stopped_charges' in obs, list(obs))
 
+print('\n--- a card named after a store does not claim the shopping ---')
+with app.app_context():
+    db.session.add(A.Debt(id=40, user_id=1, name='Costco Visa', type='credit_card', balance=500))
+    db.session.flush()
+    db.session.add_all(
+        [A.RecurringBill(id=41, user_id=1, name='Costco Visa', payee='Citi', category='debt',
+                         amount=100, frequency='monthly', active=True, linked_debt_id=40)]
+        + txns(1, 'Costco', 95.0, 7, 12, category='personal')
+        + txns(1, 'CITI AUTOPAY', 100.0, 30, 6, category='transfer'))
+    for i, t in enumerate(txns(1, 'COSTCO GAS', lambda i: 80 + i * 1.37, 8, 12, 'transportation')):
+        t.merchant = 'Costco'
+        db.session.add(t)
+    for i in range(6):
+        db.session.add(A.SpendTransaction(
+            user_id=1, posted_at=TODAY - timedelta(days=30 * i + 5), description='CLOUD PLAN',
+            merchant='Cloud Plan', amount=19.99 if i else 99.09, category='subscriptions',
+            source='csv', external_id='cloud-%d' % i, spread_months=None if i else 12))
+    db.session.commit()
+d5 = scan()
+k5 = by_key(d5)
+check('the shopping is not the card payment', k5['COSTCO']['matched_bill_id'] is None, k5['COSTCO'])
+check('the payment is', k5['CITI AUTOPAY']['matched_bill_id'] == 41, k5['CITI AUTOPAY'])
+check('fuel is not mixed in with it', (k5['COSTCO']['occurrences'], k5['COSTCO']['typical_amount'])
+      == (12, 95.0), k5['COSTCO'])
+check('nor offered as a subscription', 'COSTCO GAS' not in k5, list(k5))
+check('a plan marked as covering a year is read as yearly',
+      k5['CLOUD PLAN']['cadence'] == 'annual' and not k5['CLOUD PLAN']['price_increased'],
+      k5['CLOUD PLAN'])
+with app.app_context():
+    off = [x for x in A._bill_drift(1)['drifted'] if x['name'] == 'Costco Visa']
+check('and the card bill is not told to change', off == [], off)
+
 print('\n' + ('=' * 60))
 if fails:
     print('FAILED (%d):' % len(fails))

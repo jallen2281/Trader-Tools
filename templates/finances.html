@@ -958,6 +958,7 @@
                 const badges = (r.kind === 'deposit' ? ' <span class="badge b-inv" style="font-size:0.72em;">deposit</span>' : '') +
                     (r.direction === 'transfer' && r.txn && r.txn.repeat_of_id ? ' <span class="badge b-inv" style="font-size:0.72em;" title="PayPal and the card both reported this purchase. The card\'s row is the one that counts.">repeat &middot; counted on the card</span>' :
                      r.direction === 'transfer' ? ` <span class="badge b-inv" style="font-size:0.72em;"${r.txn && r.txn.paired_deposit_id ? ' title="matched to the deposit on the other account"' : ''}>${r.txn && r.txn.paired_deposit_id ? 'transfer &middot; paired' : 'transfer'}</span>` : '') +
+                    (r.txn && r.txn.full_amount ? ` <span class="badge b-inv" style="font-size:0.72em;" title="${fmt2(r.txn.full_amount)} in all. The PayPal balance paid ${fmt2(r.txn.amount)}, which is what counts here; the rest is on the card's own row.">split &middot; ${fmt2(r.txn.full_amount - r.txn.amount)} on the card</span>` : '') +
                     (r.pending ? ' <span class="badge b-inv" style="font-size:0.72em;">pending</span>' : '') +
                     (r.spread_months ? ` <span class="badge b-inv" style="font-size:0.72em;">over ${r.spread_months} mo</span>` : '');
                 return `<tr>
@@ -1625,6 +1626,7 @@
               <button class="btn2 primary" onclick="saveDeposit(${e.id||0})">Save</button>
               <button class="btn2" onclick="closeModal()">Cancel</button>
               ${manual?`<button class="btn2 danger" onclick="delDeposit(${e.id})">Delete</button>`:''}
+              ${(!isNew&&!manual)?`<button class="btn2" onclick="openArrival(${e.id})">Match or re-file&hellip;</button>`:''}
               <span id="dpMsg" class="muted" style="align-self:center;font-size:0.85em;"></span>
             </div>`);
         const srcSel = document.getElementById('dpSrc');
@@ -1680,13 +1682,13 @@
         const r = await fetch(url,{method:id?'PUT':'POST',credentials:'same-origin',
             headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
         if(!r.ok){ g('dpMsg').textContent=((await r.json().catch(()=>({}))).error)||'Could not save'; return; }
-        closeModal(); loadLedger(); loadOutlook();
+        closeModal(); loadLedger(); loadOutlook(); loadEntities();
     }
     async function delDeposit(id) {
         if(!confirm('Delete this income entry?')) return;
         const r = await fetch(`/api/finance/deposits/${id}`,{method:'DELETE',credentials:'same-origin'});
         if(!r.ok){ document.getElementById('dpMsg').textContent='Could not delete'; return; }
-        closeModal(); loadLedger(); loadOutlook();
+        closeModal(); loadLedger(); loadOutlook(); loadEntities();
     }
     async function attributeAll() {
         const r = await fetch('/api/finance/deposits/attribute-all',{method:'POST',credentials:'same-origin'});
@@ -2447,27 +2449,7 @@ ${t.already_held} already held — history this connection inherited, not re-imp
            money the books are treating as though it never arrived is missing from the
            income side of these very books — and a reader looking at a deficit is the
            reader who needs to know it might not be one. */
-        const ua = rep.unpaired_arrivals || {};
-        const review = !ua.count ? '' :
-            `<div style="margin:12px 2px 0;padding:10px 12px;border-radius:9px;background:rgba(245,158,11,.09);border-left:3px solid #f59e0b;">
-                <div style="font-size:0.9em;line-height:1.5;"><strong>${fmt(ua.total)} arrived that counts as neither income nor spending</strong></div>
-                <div class="muted" style="font-size:0.8em;margin:4px 0 8px;line-height:1.55;">
-                  ${ua.count} deposit${ua.count === 1 ? '' : 's'} classified as a transfer in, with no matching outflow
-                  on any other connected account &mdash; so there is no other half, and ${ua.count === 1 ? 'it is' : 'they are'} not
-                  money moving between your own accounts. It came from outside: pay, a brokerage drawdown, a
-                  reimbursement, a gift. Nothing in the data says which, so it is left here to be named rather than
-                  guessed at &mdash; but while it sits unnamed it is counted nowhere.
-                  Tying it to an income source resolves it.
-                </div>
-                <table class="fin-table" style="font-size:0.82em;"><tbody>${
-                    (ua.arrivals || []).map(a => `<tr>
-                        <td style="white-space:nowrap;">${esc(a.posted_at || '')}</td>
-                        <td>${esc(a.description || 'Deposit')}</td>
-                        <td class="muted">${esc(a.account_name || '')}</td>
-                        <td style="text-align:right;white-space:nowrap;"><strong>${fmt(a.amount)}</strong></td>
-                    </tr>`).join('')}</tbody></table>${
-                    ua.truncated ? `<div class="muted" style="font-size:0.78em;padding-top:6px;">showing ${(ua.arrivals || []).length} of ${ua.count}</div>` : ''}
-            </div>`;
+        const review = arrivalsBox(rep.unpaired_arrivals || {});
         /* One vehicle deducted two ways. The standard mileage rate already contains fuel,
            oil, repairs and depreciation, so a car-and-truck expense row on a book that
            also logs trips claims the same mile twice. Shown beside the Mileage column it
@@ -2524,6 +2506,117 @@ ${t.already_held} already held — history this connection inherited, not re-imp
             'which would divide four months of records by ten months of calendar. A single large purchase ' +
             '($5,000 or more, and a tenth of the total) is counted once instead of projected; a smaller yearly bill ' +
             'is still stretched by the rate, so read it with the number of days beside it.</p>';
+    }
+    /* ---- Money that arrived and has not been named ----
+       Most of it is income already entered by hand, so the likely entry is offered on the
+       row itself, and all of them at once. Anything else opens a window that asks what it
+       was. The last change can be undone from the same place. */
+    let ARR_DONE = null, ARR_ROWS = [];
+    const arrDay = iso => new Date(iso + 'T00:00').toLocaleDateString('en-US', {month:'short', day:'numeric'});
+    const arrEntry = m => `${esc(m.description || m.source || 'Income')}${m.who ? ' from ' + esc(m.who) : ''}, ${arrDay(m.date)}`;
+    function arrivalsBox(ua) {
+        ARR_ROWS = ua.arrivals || [];
+        const likely = ARR_ROWS.filter(a => a.match), one = ua.count === 1;
+        const done = ARR_DONE ? `<div style="font-size:0.85em;margin:12px 2px 0;" role="status">&#10003; ${esc(ARR_DONE.text)}
+            <button class="link-btn" style="margin-left:6px;" onclick="undoArrivals()">Undo</button></div>` : '';
+        if (!ua.count) return done;
+        return done + `<div id="arrivals" style="margin:12px 2px 0;padding:10px 12px;border-radius:9px;background:rgba(245,158,11,.09);border-left:3px solid #f59e0b;">
+                <div style="display:flex;gap:10px;align-items:center;justify-content:space-between;flex-wrap:wrap;">
+                  <strong style="font-size:0.9em;line-height:1.5;">${fmt(ua.total)} arrived that counts as neither income nor spending</strong>
+                  ${likely.length > 1 ? `<button class="btn2" onclick="confirmArrivals()">Match all ${likely.length}&hellip;</button>` : ''}
+                </div>
+                <div class="muted" style="font-size:0.8em;margin:4px 0 8px;line-height:1.55;">
+                  ${ua.count} deposit${one ? '' : 's'} classified as a transfer in, with no matching outflow
+                  on any other connected account, so ${one ? 'it is' : 'they are'} not money moving between your own
+                  accounts. Until ${one ? 'it is named, it counts' : 'they are named, they count'} nowhere.
+                  Click one to match it to income you already entered, or to say what it was.
+                </div>
+                <table class="fin-table" style="font-size:0.82em;"><tbody>${
+                    ARR_ROWS.map(a => `<tr style="cursor:pointer;" onclick="openArrival(${Number(a.id)})">
+                        <td>${esc(a.description || 'Deposit')}<div class="muted" style="font-size:0.92em;">${[a.posted_at, a.account_name].filter(Boolean).map(esc).join(' &middot; ')}</div>${
+                            a.match ? `<div style="font-size:0.92em;">Looks like ${arrEntry(a.match)} <span class="muted">(entered by hand)</span></div>` : ''}</td>
+                        <td style="text-align:right;white-space:nowrap;"><strong>${fmt2(a.amount)}</strong></td>
+                        <td style="text-align:right;">${a.match
+                            ? `<button class="link-btn" style="padding:4px 6px;" onclick="event.stopPropagation();matchArrivals([${Number(a.id)}])">Match</button> ` : ''}<button
+                            class="link-btn" style="padding:4px 6px;white-space:nowrap;" onclick="event.stopPropagation();openArrival(${Number(a.id)})">${a.match ? 'Other' : 'Name it'}&hellip;</button></td>
+                    </tr>`).join('')}</tbody></table>${
+                    ua.truncated ? `<div class="muted" style="font-size:0.78em;padding-top:6px;">showing ${ARR_ROWS.length} of ${ua.count}</div>` : ''}
+            </div>`;
+    }
+    async function arrSend(items, text) {
+        const say = m => { const el = document.getElementById('arrMsg'); if (el) el.textContent = m; else alert(m); };
+        try {
+            const r = await fetch('/api/finance/deposits/reconcile', {method:'POST', credentials:'same-origin',
+                headers:{'Content-Type':'application/json'}, body: JSON.stringify({items})});
+            if (!r.ok) { say((await r.json().catch(() => ({}))).error || 'Could not save'); return; }
+        } catch (e) { say('Could not save'); return; }
+        ARR_DONE = text ? {text, ids: items.map(i => i.id)} : null;
+        closeModal(); loadEntities(); loadLedger(); loadOutlook();
+    }
+    function undoArrivals() { if (ARR_DONE) arrSend(ARR_DONE.ids.map(id => ({id, as:'clear'})), ''); }
+    function matchArrivals(ids) {
+        const rows = ARR_ROWS.filter(a => a.match && ids.includes(a.id));
+        arrSend(rows.map(a => ({id: a.id, as: 'match', tie: a.match.tie})), rows.length === 1
+            ? `${fmt2(rows[0].amount)} matched to income you entered.` : `${rows.length} deposits matched to income you entered.`);
+    }
+    function confirmArrivals() {
+        const rows = ARR_ROWS.filter(a => a.match);
+        showModal(`<h2 style="margin:0 0 6px;">Match ${rows.length} deposits?</h2>
+            <p class="muted" style="font-size:0.85em;margin:0 0 10px;line-height:1.5;">Each is the same amount as income you entered by hand, within a week of it. Your entry stays the one that counts, so your income does not change.</p>
+            <div style="max-height:46vh;overflow-y:auto;"><table class="fin-table" style="font-size:0.84em;"><thead><tr><th>From the bank</th><th>Your entry</th><th style="text-align:right;">Amount</th></tr></thead><tbody>${
+                rows.map(a => `<tr><td>${esc(a.description || 'Deposit')}, ${arrDay(a.posted_at)}</td><td>${arrEntry(a.match)}</td><td style="text-align:right;">${fmt2(a.amount)}</td></tr>`).join('')}</tbody></table></div>
+            <div style="display:flex;gap:10px;margin-top:16px;align-items:center;flex-wrap:wrap;">
+              <button class="btn2 primary" onclick="matchArrivals(ARR_ROWS.filter(a=>a.match).map(a=>a.id))">Match all ${rows.length}</button>
+              <button class="btn2" onclick="closeModal()">Cancel</button>
+              <span id="arrMsg" class="neg" style="font-size:0.85em;"></span></div>`);
+    }
+    async function openArrival(id) {
+        let d;
+        try {
+            const r = await fetch(`/api/finance/deposits/${id}/matches`, {credentials:'same-origin'});
+            d = await r.json();
+            if (!r.ok) throw new Error(d.error);
+        } catch (e) { alert((e && e.message) || 'Could not open that deposit'); return; }
+        const x = d.deposit, pick = x.tie || (x.waiting ? d.likely : null);
+        const now = x.tie || x.waiting ? '' : x.kind === 'income' ? (x.income_source_id ? 'income' : '') : x.kind;
+        const choice = (v, on, main, side) => `<label style="display:flex;gap:9px;align-items:flex-start;padding:8px 4px;border-top:1px solid var(--border);cursor:pointer;font-size:0.88em;line-height:1.4;">
+            <input type="radio" name="arrPick" value="${v}" ${on ? 'checked' : ''} style="margin-top:3px;">
+            <span style="flex:1;min-width:0;">${main}</span>${side ? `<span style="text-align:right;white-space:nowrap;">${side}</span>` : ''}</label>`;
+        const entry = c => {
+            const off = Math.round((c.amount - x.amount) * 100) / 100;
+            return choice(c.tie, c.tie === pick,
+                arrEntry(c) + (c.source && c.description ? `<div class="muted" style="font-size:0.92em;">${esc(c.source)}</div>` : ''),
+                `${fmt2(c.amount)}<div class="muted" style="font-size:0.88em;">${off ? fmt2(Math.abs(off)) + (off > 0 ? ' more' : ' less') : 'same amount'}</div>`);
+        };
+        const srcs = (OUTLOOK && OUTLOOK.income_sources) || [];
+        showModal(`<h2 style="margin:0 0 6px;">What was this deposit?</h2>
+            <div style="font-size:0.95em;"><strong>${fmt2(x.amount)}</strong> &middot; ${esc(x.description || 'Deposit')}</div>
+            <div class="muted" style="font-size:0.82em;margin-bottom:12px;">${esc(x.posted_at)}${x.account_name ? ' &middot; ' + esc(x.account_name) : ''}${
+                x.waiting ? '' : ` &middot; filed as ${esc(x.tie ? 'income you entered' : String(x.kind_label).toLowerCase())}`}</div>
+            <div class="fld">Income you already entered</div>
+            <div style="max-height:32vh;overflow-y:auto;">${d.candidates.map(entry).join('')
+                || '<p class="muted" style="font-size:0.85em;margin:6px 0;">Everything you entered is already matched.</p>'}${
+                d.more ? `<p class="muted" style="font-size:0.8em;margin:6px 0;">${d.more} less likely entries not shown.</p>` : ''}</div>
+            <div class="fld" style="margin-top:14px;">Or something else</div>
+            ${srcs.length ? choice('income', now === 'income', `Income I have not entered, from
+                <select id="arrSrc" class="fin-in" style="padding:3px 6px;max-width:100%;" onchange="document.querySelector('input[name=arrPick][value=income]').checked=true">
+                <option value="">choose&hellip;</option>${srcs.map(s => `<option value="${s.id}" ${String(x.income_source_id || '') === String(s.id) ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}</select>`) : ''}
+            ${choice('refund', now === 'refund', 'A refund or reimbursement<div class="muted" style="font-size:0.92em;">Not counted as income.</div>')}
+            ${choice('own_account', now === 'own_account', 'My own money from another account<div class="muted" style="font-size:0.92em;">Such as a brokerage sale. Not counted as income.</div>')}
+            <div style="display:flex;gap:10px;margin-top:16px;align-items:center;flex-wrap:wrap;">
+              <button class="btn2 primary" onclick="saveArrival(${Number(x.id)})">Save</button>
+              <button class="btn2" onclick="closeModal()">Cancel</button>
+              ${x.waiting || !x.kind_locked ? '' : `<button class="link-btn" onclick="arrSend([{id:${Number(x.id)},as:'clear'}],'')">Undo how it is filed</button>`}
+              <span id="arrMsg" class="neg" style="font-size:0.85em;"></span></div>`);
+    }
+    function saveArrival(id) {
+        const on = document.querySelector('input[name=arrPick]:checked');
+        if (!on) { document.getElementById('arrMsg').textContent = 'Choose what it was'; return; }
+        const v = on.value, src = document.getElementById('arrSrc');
+        if (v === 'income') arrSend([{id, as:'income', income_source_id: src.value || null}], 'Deposit counted as income.');
+        else if (v === 'refund') arrSend([{id, as:'refund'}], 'Deposit filed as a refund or reimbursement.');
+        else if (v === 'own_account') arrSend([{id, as:'own_account'}], 'Deposit filed as your own money.');
+        else arrSend([{id, as:'match', tie: v}], 'Deposit matched to income you entered.');
     }
     function openEntity(e) {
         const x = e || {kind:'farm', name:''};

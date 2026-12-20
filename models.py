@@ -2224,8 +2224,11 @@ class SpendTransaction(db.Model):
     # _file_wallet_repeats. No foreign key: the bank retires a pending row and sends the
     # posted one under a new id, and a constraint would fail the whole sync over it.
     # repeat_category is what the row was filed under before, so letting go restores it.
+    # full_amount is set when the card paid only PART of it: the price PayPal reported,
+    # while `amount` holds the share that came out of the PayPal balance.
     repeat_of_id = db.Column(db.Integer, index=True)
     repeat_category = db.Column(db.String(50))
+    full_amount = db.Column(db.Numeric(12, 2, asdecimal=False))
     # When this payment was taken off the balance of a hand-tracked debt. The marker is
     # what makes it idempotent: a re-sync re-reads the same transaction, and without it
     # every sync would pay the loan down again.
@@ -2299,6 +2302,7 @@ class SpendTransaction(db.Model):
             'pending': bool(self.pending), 'notes': self.notes,
             'paired_deposit_id': self.paired_deposit_id,
             'repeat_of_id': self.repeat_of_id,
+            'full_amount': self.full_amount,
             'spread_months': int(self.spread_months) if (self.spread_months or 1) > 1 else None,
             'spread_start': self.spread_first_month().strftime('%Y-%m') if (self.spread_months or 1) > 1 else None,
             'spread_end': self.spread_last_month().strftime('%Y-%m') if (self.spread_months or 1) > 1 else None,

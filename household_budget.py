@@ -66,16 +66,8 @@ def is_carrying_cost(text):
     return any(w in t for w in _CARRYING_WORDS)
 
 
-def _bill_keys(bill):
-    return [k for k in (recurring_detector.merchant_key(bill.get('payee')),
-                        recurring_detector.merchant_key(bill.get('name'))) if k]
-
-
-def _same_merchant(merchant, bill):
-    k = recurring_detector.merchant_key(merchant)
-    if not k:
-        return False
-    return any(b == k or b.split()[0] == k.split()[0] for b in _bill_keys(bill))
+def _bills_for(merchant, bills):
+    return recurring_detector.bills_named(recurring_detector.merchant_key(merchant), bills)[0]
 
 
 def is_bill_charge(merchant, amount, bills):
@@ -86,16 +78,17 @@ def is_bill_charge(merchant, amount, bills):
     it from the only place it could be noticed. A miss leaves a real bill showing as
     spending, which someone can see; a false match hides spending, which nobody can.
 
+    The size may also be the bill's monthly share (`monthly`): a yearly charge spread over
+    the year reaches the budget a twelfth at a time.
+
     Callers must leave card-payment bills out of `bills`. "Costco Visa" shares a first word
     with every trip to Costco.
     """
     amt = float(amount or 0)
-    for b in bills:
-        size = float(b.get('amount') or 0)
-        if size <= 0 or not _same_merchant(merchant, b):
-            continue
-        if size * BILL_AMOUNT_LOW <= abs(amt) <= size * BILL_AMOUNT_HIGH:
-            return True
+    for b in _bills_for(merchant, bills):
+        for size in (float(b.get('amount') or 0), float(b.get('monthly') or 0)):
+            if size > 0 and size * BILL_AMOUNT_LOW <= abs(amt) <= size * BILL_AMOUNT_HIGH:
+                return True
     return False
 
 
@@ -107,12 +100,11 @@ def is_declared(merchant, amount, bills):
     STUDENT ACCOUNTS" $515.00, so the same amount to the dollar settles it too. Getting this
     wrong counts a bill twice.
     """
+    if _bills_for(merchant, bills):
+        return True
     amt = float(amount or 0)
-    for b in bills:
-        size = float(b.get('amount') or 0)
-        if _same_merchant(merchant, b) or (size > 0 and abs(size - amt) <= size * 0.01):
-            return True
-    return False
+    sizes = [float(b.get('amount') or 0) for b in bills]
+    return any(s > 0 and abs(s - amt) <= s * 0.01 for s in sizes)
 
 
 def split_everyday(rows, bills):

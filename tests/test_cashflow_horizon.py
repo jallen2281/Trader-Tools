@@ -155,6 +155,22 @@ with A.app.app_context():
     check('the threshold sits above a single rent payment',
           detail2['outlier_threshold'] > 1500.0, detail2['outlier_threshold'])
 
+    print('\n--- a card named after a store does not hide what is bought there ---')
+    from models import Debt
+    visa = Debt(user_id=UID, name='Groceries Visa', type='credit_card', balance=100.0)
+    db.session.add(visa)
+    db.session.flush()
+    card_bill = RecurringBill(user_id=UID, name='Groceries Visa', payee='Citi', category='debt',
+                              amount=100.00, frequency='monthly', linked_debt_id=visa.id,
+                              next_due_date=TODAY + timedelta(days=9))
+    db.session.add(card_bill)
+    db.session.commit()
+    burn3, detail3 = A._variable_daily_burn(UID)
+    check('the groceries still count', abs(burn3 - burn) < 0.01, (burn, burn3, detail3))
+    db.session.delete(card_bill)
+    db.session.delete(visa)
+    db.session.commit()
+
     print('\n--- the per-item view agrees with the budget total ---')
     # _spend_items must stay a different VIEW of the same money, not a second opinion.
     w_start, w_end = TODAY - timedelta(days=90), TODAY - timedelta(days=1)

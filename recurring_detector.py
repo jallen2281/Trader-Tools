@@ -16,6 +16,9 @@ import re
 from collections import defaultdict
 from datetime import date, timedelta
 
+# Categories a payment to a card is filed under. Anything else is something bought.
+PAYMENT_CATEGORIES = ('transfer', 'debt')
+
 # Payment processors prepend their own marker; the merchant is what follows.
 _PROCESSOR_PREFIX = re.compile(
     r'^(SQ|TST|SP|PP|PAYPAL|SUMUP|IC|EB|WL|CKE)\s*\*+\s*', re.I)
@@ -43,6 +46,13 @@ CADENCES = [
 MIN_OCCURRENCES = 3
 AMOUNT_TOLERANCE = 0.15      # a charge may drift this much and still be "the same" charge
 PRICE_INCREASE_THRESHOLD = 0.10
+# A bill taken weekly is the same figure most weeks. Trips to a shop are weekly too, and
+# almost never come to the same total twice.
+TRIP_CADENCES = ('weekly', 'biweekly')
+MIN_SAME_AMOUNT_SHARE = 1 / 3.0
+# How many months a charge was marked as covering -> the cadence that makes it.
+COVERS = {3: ('quarterly', 91), 6: ('semiannual', 182), 12: ('annual', 365)}
+PUMP_SUFFIX = ' GAS'
 
 
 def merchant_key(text):
@@ -73,6 +83,32 @@ def merchant_key(text):
         tokens.append(tok)
     # Two words is enough to identify a merchant and avoids splitting on trailing noise.
     return ' '.join(tokens[:2])
+
+
+_PUMP = re.compile(r'\b(GAS|FUEL)\b')
+
+
+def _plain(text):
+    return _WS.sub(' ', _PUNCT.sub(' ', str(text or '').upper())).strip()
+
+
+def at_the_pump(merchant, description):
+    """Whether a store's charge was fuel rather than shopping.
+
+    A warehouse club or grocer sells both under one merchant name, and only the bank's
+    description says which: merchant "Costco", description "Costco Gas". A business with
+    fuel in its own name ("Lansing Ice and Fuel") is not a store with a pump.
+    """
+    shop, text = _plain(merchant), _plain(description)
+    if not shop or _PUMP.search(shop) or not text.startswith(shop + ' '):
+        return False
+    return bool(_PUMP.search(text[len(shop):]))
+
+
+def charge_key(merchant, description=None):
+    """merchant_key, with a store's fuel kept apart from its shopping."""
+    key = merchant_key(merchant or description)
+    return key + PUMP_SUFFIX if key and at_the_pump(merchant, description) else key
 
 
 def _classify(interval_days):
@@ -112,7 +148,8 @@ def _merge_lengthened(groups):
         target = None
         if len(k.split()) >= 2:
             for other in keys:
-                if other != k and len(other) > len(k) and other.startswith(k):
+                if (other != k and len(other) > len(k) and other.startswith(k)
+                        and other != k + PUMP_SUFFIX):
                     target = moved.get(other, other)
                     break
         if target:
@@ -128,7 +165,7 @@ def detect(transactions, today=None):
 
     `transactions`: dicts with posted_at (date), amount (positive = money out), and one of
     merchant / description. Refunds and credits are ignored — a negative amount is not a
-    subscription.
+    subscription. `months` is how long a charge was marked as covering, when someone said.
     """
     today = today or date.today()
     groups = defaultdict(list)
@@ -137,12 +174,15 @@ def detect(transactions, today=None):
         when = t.get('posted_at')
         if amount <= 0 or not when:
             continue
-        key = merchant_key(t.get('merchant') or t.get('description'))
+        key = charge_key(t.get('merchant'), t.get('description'))
         if not key:
             continue
-        groups[key].append({'date': when, 'amount': amount,
-                            'label': (t.get('merchant') or t.get('description') or key),
-                            'category': t.get('category') or 'other'})
+        label = t.get('merchant') or t.get('description') or key
+        if at_the_pump(t.get('merchant'), t.get('description')):
+            label += ' gas'
+        groups[key].append({'date': when, 'amount': amount, 'label': label,
+                            'category': t.get('category') or 'other',
+                            'months': t.get('months') or 1})
 
     groups = _merge_lengthened(groups)
 
@@ -177,6 +217,12 @@ def detect(transactions, today=None):
         on_schedule = [g for g in gaps if abs(g - nominal) <= tol * 2]
         if len(on_schedule) < max(2, int(len(gaps) * 0.6)):
             continue
+        # Somewhere you go every week is not something that bills you every week. Fuel is
+        # the hard case: fill-ups are regular and land within a few dollars of each other.
+        if cadence in TRIP_CADENCES:
+            cents = [round(a * 100) for a in amounts]
+            if max(cents.count(c) for c in cents) < len(cents) * MIN_SAME_AMOUNT_SHARE:
+                continue
 
         last = rows[-1]['date']
         next_expected = last + timedelta(days=int(round(median_gap)))
@@ -185,6 +231,15 @@ def detect(transactions, today=None):
         stopped = (today - last).days > median_gap * 1.5
         latest = rows[-1]['amount']
         prior = _median([r['amount'] for r in rows[:-1]]) if len(rows) > 1 else latest
+        # Moving from monthly to yearly is one big charge, not a price rise. Its size is
+        # only comparable with what the same stretch used to cost.
+        months = rows[-1]['months']
+        if months in COVERS and COVERS[months][1] > nominal:
+            prior = prior * COVERS[months][1] / median_gap
+            cadence, median_gap = COVERS[months]
+            typical = latest
+            next_expected = last + timedelta(days=median_gap)
+            stopped = (today - last).days > median_gap * 1.5
 
         found.append({
             'merchant_key': key,
@@ -211,21 +266,39 @@ def detect(transactions, today=None):
     return found
 
 
+def bills_named(key, bills):
+    """(the bills a merchant key could be, whether the name matched in full).
+
+    The whole name wins. A shared first word is the fallback, and it earns its place:
+    banks write "WATERCRESS FIN" for the bill called "Watercress". But one company sells
+    more than one thing, and "Google Fi" is not "Google One", so the first word only
+    speaks when no bill has the name itself.
+    """
+    if not key:
+        return [], False
+    named = [(b, [k for k in (merchant_key(b.get('payee')), merchant_key(b.get('name'))) if k])
+             for b in bills]
+    exact = [b for b, keys in named if key in keys]
+    if exact:
+        return exact, True
+    first = key.split()[0]
+    return [b for b, keys in named if any(k.split()[0] == first for k in keys)], False
+
+
 def bill_matches(charge, bills):
     """Whether a declared RecurringBill plausibly covers this detected charge.
 
     Matched on merchant identity rather than amount: a bill whose amount drifted is still
-    the same bill, whereas two unrelated services costing the same are not.
+    the same bill, whereas two unrelated services costing the same are not. A first word
+    that fits several bills picks none of them.
+
+    A bill that pays a card (`pays_card`) only ever matches a payment. "Costco Visa" is
+    the card; a charge from Costco is something bought there.
     """
-    ck = charge['merchant_key']
-    for b in bills:
-        for candidate in (b.get('payee'), b.get('name')):
-            bk = merchant_key(candidate)
-            if not bk:
-                continue
-            if bk == ck or bk.split()[0] == ck.split()[0]:
-                return b
-    return None
+    if charge.get('category') not in PAYMENT_CATEGORIES:
+        bills = [b for b in bills if not b.get('pays_card')]
+    hits, exact = bills_named(charge['merchant_key'], bills)
+    return hits[0] if hits and (exact or len(hits) == 1) else None
 
 
 def annotate_matches(charges, bills):

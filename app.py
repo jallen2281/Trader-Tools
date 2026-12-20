@@ -1647,11 +1647,14 @@ def _apply_spend_fields(x, d):
         x.category = c if c in BUDGET_CATEGORIES else 'other'
         # A person said so. The sync must not quietly undo it on the next update.
         x.category_locked = True
-        if x.category not in NON_SPEND_CATEGORIES:
+        if x.category not in NON_SPEND_CATEGORIES and x.full_amount is None:
             x.repeat_of_id = None       # they say it is a purchase of its own
     if 'amount' in d:
         try:
-            x.amount = round(float(d.get('amount') or 0), 2)
+            amount = round(float(d.get('amount') or 0), 2)
+            if x.repeat_of_id and amount != round(float(x.amount or 0), 2):
+                x.repeat_of_id = x.full_amount = None       # theirs now, not a worked-out share
+            x.amount = amount
         except (TypeError, ValueError):
             pass
     if 'paid_from' in d:
@@ -3199,7 +3202,7 @@ def finance_bulk_file():
             if set_cat and cat:
                 t.category = cat
                 t.category_locked = True
-                if cat not in NON_SPEND_CATEGORIES:
+                if cat not in NON_SPEND_CATEGORIES and t.full_amount is None:
                     t.repeat_of_id = None
             changed += 1
     if deposit_ids:
@@ -3397,6 +3400,18 @@ def _deposit_book(dep, src, fallback):
     return dep.entity_id or (src.entity_id if src else None) or fallback
 
 
+def _named_as_income(x, sid):
+    """Naming the job a deposit came from says it is income, so file it as income.
+
+    Left as the bank's transfer_in it dropped off the unnamed list and was still counted
+    nowhere. Something filed as a refund changes too, but only when the source is new:
+    saving a form that merely repeats it decides nothing.
+    """
+    if (x.kind in UNCOUNTED_DEPOSIT_KINDS
+            or (x.kind in ('refund', 'own_account') and sid != x.income_source_id)):
+        x.kind, x.kind_locked = 'income', True
+
+
 def _apply_deposit_fields(x, d, uid):
     """Validate and apply the editable parts of a deposit. Raises ValueError."""
     if 'posted_at' in d:
@@ -3434,6 +3449,8 @@ def _apply_deposit_fields(x, d, uid):
             if not IncomeSource.query.filter(IncomeSource.id == sid,
                                              _visible(IncomeSource, uid)).first():
                 raise ValueError('income source not found')
+            if 'kind' not in d:
+                _named_as_income(x, sid)
             x.income_source_id = sid
     if 'income_event_id' in d:
         eid = d.get('income_event_id')
@@ -3563,6 +3580,103 @@ def finance_modify_deposit(did):
         return jsonify({'error': str(e)}), 400
     db.session.commit()
     return jsonify(x.to_dict())
+
+
+def _reconcile_deposit(x, item, uid):
+    """Say what one bank deposit was. Raises ValueError with a reason a person can act on.
+
+    Whatever it was filed as before is dropped first, so changing your mind is the same
+    single step as deciding, and no leftover match can keep the money out of the totals.
+    """
+    if x.is_manual():
+        raise ValueError('you entered that one by hand; match the bank deposit to it instead')
+    what = item.get('as')
+    x.settles_deposit_id = x.income_event_id = x.income_source_id = None
+    if what == 'match':
+        kind, _, rid = str(item.get('tie') or '').partition(':')
+        field = {'deposit': 'settles_deposit_id', 'event': 'income_event_id'}.get(kind)
+        if not field or not rid.isdigit():
+            raise ValueError('choose the income it matches')
+        if kind == 'event' and PlaidDeposit.query.filter(
+                PlaidDeposit.user_id == uid, PlaidDeposit.income_event_id == int(rid),
+                PlaidDeposit.id != x.id).first():
+            raise ValueError('that payment is already matched to another deposit')
+        _apply_deposit_fields(x, {'kind': 'income', field: int(rid)}, uid)
+    elif what == 'income':
+        if not item.get('income_source_id'):
+            raise ValueError('choose which income it is')
+        _apply_deposit_fields(x, {'kind': 'income',
+                                  'income_source_id': item['income_source_id']}, uid)
+    elif what in ('refund', 'own_account'):
+        _apply_deposit_fields(x, {'kind': what}, uid)
+    elif what == 'clear':
+        acct = PlaidAccount.query.filter_by(user_id=uid, account_id=x.plaid_account_id).first()
+        x.kind = _classify_deposit({'personal_finance_category': {'primary': x.pfc_primary}},
+                                   acct.type if acct else None)
+        x.kind_locked = False
+    else:
+        raise ValueError('say what it was: match, income, refund, own_account or clear')
+
+
+@app.route('/api/finance/deposits/reconcile', methods=['POST'])
+@require_api_auth
+def finance_reconcile_deposits():
+    """File one or many bank deposits. All of them or none: half a batch would leave the
+    reader working out which half."""
+    uid = _get_current_user_id()
+    if not uid:
+        return jsonify({'error': 'Authentication required'}), 401
+    items = (request.get_json() or {}).get('items')
+    if (not isinstance(items, list) or not 0 < len(items) <= 300
+            or not all(isinstance(i, dict) for i in items)):
+        return jsonify({'error': 'items must be a list of 1 to 300 deposits'}), 400
+    for item in items:
+        did = str(item.get('id') or '')
+        x = PlaidDeposit.query.filter_by(id=int(did), user_id=uid).first() if did.isdigit() else None
+        if not x:
+            db.session.rollback()
+            return jsonify({'error': 'deposit not found', 'id': item.get('id')}), 404
+        what = ('%s, $%.2f: ' % (x.description or 'Deposit', float(x.amount or 0))
+                if len(items) > 1 else '')
+        try:
+            _reconcile_deposit(x, item, uid)
+        except ValueError as e:
+            db.session.rollback()
+            return jsonify({'error': what + str(e), 'id': item.get('id')}), 400
+    db.session.commit()
+    return jsonify({'changed': len(items)})
+
+
+@app.route('/api/finance/deposits/<int:did>/matches', methods=['GET'])
+@require_api_auth
+def finance_deposit_matches(did):
+    """The income already entered by hand that one bank deposit could be, likeliest first."""
+    uid = _get_current_user_id()
+    if not uid:
+        return jsonify({'error': 'Authentication required'}), 401
+    x = PlaidDeposit.query.filter_by(id=did, user_id=uid).first()
+    if not x:
+        return jsonify({'error': 'Not found'}), 404
+    if x.is_manual():
+        return jsonify({'error': 'that is income you entered by hand'}), 400
+    recorded = _recorded_income(uid, keep=x)
+    likely = (_suggest_matches([x], recorded).get(x.id) or {}).get('tie')
+    tie = ('deposit:%d' % x.settles_deposit_id if x.settles_deposit_id
+           else 'event:%d' % x.income_event_id if x.income_event_id else None)
+    amt = round(float(x.amount or 0), 2)
+    recorded.sort(key=lambda r: (r['tie'] != tie, r['tie'] != likely, r['amount'] != amt,
+                                 abs((r['date'] - x.posted_at).days), r['tie']))
+    acct = PlaidAccount.query.filter_by(user_id=uid, account_id=x.plaid_account_id).first()
+    return jsonify({
+        'deposit': {**x.to_dict(), 'account_name': acct.display_name() if acct else None,
+                    'kind_label': _DEPOSIT_KIND_LABELS.get(x.kind, x.kind), 'tie': tie,
+                    # Still to be named, as opposed to filed and being looked at again.
+                    'waiting': (x.kind in UNCOUNTED_DEPOSIT_KINDS and not tie
+                                and not x.income_source_id)},
+        'likely': likely,
+        'candidates': [_match_out(r) for r in recorded[:60]],
+        'more': max(0, len(recorded) - 60),
+    })
 
 
 # Balances that move in both directions. Only the payment side reaches this app when the
@@ -3842,6 +3956,7 @@ def finance_attribute_deposit(did):
         if not IncomeSource.query.filter(IncomeSource.id == sid,
                                          _visible(IncomeSource, uid)).first():
             return jsonify({'error': 'Income source not found'}), 404
+        _named_as_income(row, sid)
         row.income_source_id = sid
     db.session.commit()
     return jsonify({'success': True, 'deposit': row.to_dict()})
@@ -4224,6 +4339,8 @@ def _pair_transfers(user_id, since=None):
 # PayPal dates a purchase when it is made; the card that paid posts it up to a long
 # weekend later. The day of slack the other way is for time zones.
 WALLET_REPEAT_EARLY_DAYS, WALLET_REPEAT_LATE_DAYS = 1, 4
+# A charge for part of the price has no matching amount to vouch for it, so it gets less.
+WALLET_SPLIT_LATE_DAYS = 2
 _WALLET_PAYEE = re.compile(r'^\s*payment to\s+', re.I)
 
 
@@ -4243,18 +4360,28 @@ def _file_wallet_repeats(user_id, since=None):
     the card is what paid. PayPal's is filed with the transfers, which every spend total
     already leaves out, and points at the row that replaced it.
 
+    PayPal also spends its own balance first and charges only the rest. Then it reports
+    the whole $15.99 while the card reports $9.99, and the card's part counts twice. That
+    row keeps its category and counts the $6.00 the balance paid.
+
     Narrow, because a wrong match hides real spending:
-      - only a row on a PayPal balance account is ever set aside, never the card's,
-      - same shop, same amount to the cent, the card's row a few days later at most,
+      - only a row on a PayPal balance account is ever changed, never the card's,
+      - same shop, and the card's row a few days later at most,
+      - for a repeat, the same amount to the cent,
+      - for a split, exactly one smaller card charge it could be, and a balance share no
+        bigger than what had reached PayPal. A split empties the balance, so that is
+        counted from the one before. It is what tells $9.99 of a $15.99 purchase from an
+        unrelated $25 order at the same shop as a $318 one,
       - one card row answers for one PayPal row, the nearest in date,
-      - a row a person has filed, spread or attached a receipt to is left alone.
+      - a row a person has filed, spread or attached a receipt to is not picked up.
     A purchase only PayPal reports -- paid from its balance, or on a card with no feed --
     has no second row, so it goes on counting.
 
     Every link is checked again each time. A pending charge is replaced by its posted one
     under a new id, and sometimes never posts at all; when the card's row is gone and
-    nothing takes its place, the PayPal row goes back to what it was filed under. Returns
-    the number of rows newly set aside.
+    nothing takes its place, the PayPal row goes back to what it was. A link already made
+    is not asked to prove the shop or the balance again, so one set by hand holds where
+    the two banks spell a name differently. Returns the number of rows newly linked.
     """
     wallets = {a.account_id for a in PlaidAccount.query.filter_by(
         user_id=user_id, type='depository', subtype='paypal').all()}
@@ -4267,52 +4394,75 @@ def _file_wallet_repeats(user_id, since=None):
     if since:
         mine = mine.filter(db.or_(SpendTransaction.posted_at >= since,
                                   SpendTransaction.repeat_of_id.isnot(None)))
-    mine = mine.all()
+    mine = mine.order_by(SpendTransaction.posted_at, SpendTransaction.id).all()
     if not mine:
         return 0
-    cards = {t.id: t for t in q.filter(
+    cards = [t for t in q.filter(
         SpendTransaction.plaid_account_id.notin_(wallets),
-        SpendTransaction.posted_at >= min(t.posted_at for t in mine)
+        SpendTransaction.posted_at >= mine[0].posted_at
         - timedelta(days=WALLET_REPEAT_EARLY_DAYS)).all()
-        if (t.category or 'other') not in NON_SPEND_CATEGORIES}
+        if (t.category or 'other') not in NON_SPEND_CATEGORIES]
+    arrivals = [(d.posted_at, float(d.amount or 0)) for d in PlaidDeposit.query.filter(
+        PlaidDeposit.user_id == user_id, PlaidDeposit.plaid_account_id.in_(wallets)).all()]
 
-    def gap(w, c):
-        days = (c.posted_at - w.posted_at).days
-        if (-WALLET_REPEAT_EARLY_DAYS <= days <= WALLET_REPEAT_LATE_DAYS
-                and round(float(w.amount), 2) == round(float(c.amount), 2)
-                and _shop_names(w) & _shop_names(c)):
-            return abs(days)
-        return None
+    def price(w):
+        return round(float(w.amount if w.full_amount is None else w.full_amount), 2)
 
-    def settled(w):
-        return (w.category_locked or w.paired_deposit_id or w.tax_document_id
-                or (w.spread_months or 1) > 1)
+    def charge(c):
+        return round(float(c.amount), 2)
 
-    links, loose = {}, []
-    for w in mine:
-        c = cards.get(w.repeat_of_id)
-        if c is not None and c.id not in links and gap(w, c) is not None:
-            links[c.id] = w             # still good, and nobody else may claim that row
-        elif not settled(w) and (w.repeat_of_id or w.category not in NON_SPEND_CATEGORIES):
-            loose.append(w)
-    by_id, matched, found = {w.id: w for w in loose}, {}, 0
-    for _days, _when, wid, cid in sorted(
-            (gap(w, c), w.posted_at, w.id, c.id) for w in loose for c in cards.values()
-            if c.id not in links and gap(w, c) is not None):
-        if wid not in matched and cid not in links:
-            matched[wid], links[cid] = cid, by_id[wid]
-    for w in loose:
-        if w.id in matched:
-            found += w.repeat_of_id is None
-            w.repeat_of_id = matched[w.id]
-        elif w.repeat_of_id:
-            if w.category in NON_SPEND_CATEGORIES:
+    def near(w, c, early, late):
+        return (-early <= (c.posted_at - w.posted_at).days <= late
+                and (w.repeat_of_id == c.id or bool(_shop_names(w) & _shop_names(c))))
+
+    open_rows = [w for w in mine if w.repeat_of_id is not None or not (
+        w.category_locked or w.paired_deposit_id or w.tax_document_id
+        or (w.spread_months or 1) > 1 or w.category in NON_SPEND_CATEGORIES)]
+    match, taken = {}, set()
+    same = [(w.repeat_of_id != c.id, abs((c.posted_at - w.posted_at).days), n, c.id, w, c)
+            for n, w in enumerate(open_rows) for c in cards if charge(c) == price(w)
+            and near(w, c, WALLET_REPEAT_EARLY_DAYS, WALLET_REPEAT_LATE_DAYS)]
+    for *_rank, w, c in sorted(same, key=lambda x: x[:4]):
+        if w.id not in match and c.id not in taken:
+            match[w.id] = c
+            taken.add(c.id)
+    emptied = None
+    for w in open_rows:                 # oldest first: each split starts from the last one
+        if w.id in match:
+            continue
+        part = [c for c in cards if c.id not in taken and charge(c) < price(w)
+                and near(w, c, 0, WALLET_SPLIT_LATE_DAYS)]
+        held = [c for c in part if c.id == w.repeat_of_id]
+        if not held and len(part) != 1:
+            continue
+        c = (held or part)[0]
+        reached = sum(amt for day, amt in arrivals
+                      if day <= w.posted_at and (emptied is None or day >= emptied))
+        if held or round(price(w) - charge(c), 2) <= round(reached, 2):
+            match[w.id] = c
+            taken.add(c.id)
+            emptied = w.posted_at
+
+    found = 0
+    for w in open_rows:
+        c, linked = match.get(w.id), w.repeat_of_id is not None
+        if c is None and not linked:
+            continue
+        found += not linked
+        full = price(w)
+        split = c is not None and charge(c) < full
+        w.amount = round(full - charge(c), 2) if split else full
+        w.full_amount = full if split else None
+        if not w.category_locked:
+            moved = w.category in NON_SPEND_CATEGORIES
+            if c is not None and not split:
+                if not moved:           # also when a bank update has just refiled it
+                    w.repeat_category, w.category = w.category, 'transfer'
+            elif moved:
                 w.category = w.repeat_category or 'other'
-            w.repeat_of_id = w.repeat_category = None
-    for w in links.values():
-        # Also where a bank update has just refiled a row that was already set aside.
-        if not settled(w) and w.category not in NON_SPEND_CATEGORIES:
-            w.repeat_category, w.category = w.category, 'transfer'
+        if c is None or split:
+            w.repeat_category = None
+        w.repeat_of_id = c.id if c is not None else None
     return found
 
 
@@ -4400,6 +4550,91 @@ def _link_unfed_card_payments(user_id, since=None):
 UNCOUNTED_DEPOSIT_KINDS = ('transfer_in', 'unknown')
 
 
+# How far apart a hand entry and the bank's record of the same money may be dated and still
+# be offered as a match without being asked. A cheque clears days after it is written down.
+ARRIVAL_MATCH_DAYS = 7
+_PAYER = re.compile(r'\bpayment from\s+(.+)', re.I)
+_PAYER_NOISE = {'payment', 'from', 'deposit', 'online', 'transfer', 'mobile', 'check', 'chk',
+                'sav', 'transaction', 'the', 'and', 'zelle', 'venmo', 'paypal'}
+
+
+def _name_words(*texts):
+    words = re.findall(r'[^\W\d_]{3,}', ' '.join(t or '' for t in texts).lower())
+    return set(words) - _PAYER_NOISE
+
+
+def _recorded_income(user_id, keep=None):
+    """Income written down by hand that no bank deposit has been matched to.
+
+    Hand-entered deposits and logged payments are two tables and one question: is this
+    money already on the books? `keep` is a deposit whose own match stays in the list, so
+    it can be shown as the one chosen.
+    """
+    tied = PlaidDeposit.query.filter(
+        PlaidDeposit.user_id == user_id,
+        db.or_(PlaidDeposit.settles_deposit_id.isnot(None),
+               PlaidDeposit.income_event_id.isnot(None)))
+    if keep is not None:
+        tied = tied.filter(PlaidDeposit.id != keep.id)
+    tied = tied.all()
+    taken, paid = {d.settles_deposit_id for d in tied}, {d.income_event_id for d in tied}
+    sources = {s.id: s.name for s in IncomeSource.query.filter(
+        _visible(IncomeSource, user_id)).all()}
+    hand = PlaidDeposit.query.filter(
+        PlaidDeposit.user_id == user_id, PlaidDeposit.kind == 'income',
+        db.or_(PlaidDeposit.source == 'manual', PlaidDeposit.external_id.startswith(
+            PlaidDeposit.MANUAL_DEPOSIT_PREFIX))).all()
+    out = [{'tie': 'deposit:%d' % m.id, 'date': m.posted_at,
+            'amount': round(float(m.amount or 0), 2), 'description': m.description,
+            'who': m.merchant, 'source': sources.get(m.income_source_id)}
+           for m in hand if m.id not in taken]
+    return out + [{'tie': 'event:%d' % e.id, 'date': e.date,
+                   'amount': round(float(e.gross_amount or 0), 2), 'description': e.description,
+                   'who': None, 'source': sources.get(e.income_source_id)}
+                  for e in IncomeEvent.query.filter_by(user_id=user_id).all() if e.id not in paid]
+
+
+def _match_out(r):
+    return {**r, 'date': r['date'].isoformat()}
+
+
+def _suggest_matches(deposits, recorded):
+    """{deposit id: the hand entry it almost certainly is}. Suggestions, never applied here.
+
+    The same amount to the cent within a week, one entry per deposit. A name in common
+    comes first and then the nearest date, because a regular customer pays the same $4.50
+    every time. Where the bank names the payer and the entry names somebody else it is not
+    offered: two people buying a dozen eggs the same week are two sales. Nor is it when two
+    entries fit equally well and belong to different income.
+    """
+    ranked = {}
+    for d in deposits:
+        told = _PAYER.search(d.description or '')
+        payer = _name_words(told.group(1) if told else d.merchant)
+        words = _name_words(d.description, d.merchant)
+        for r in recorded:
+            days = abs((r['date'] - d.posted_at).days)
+            if days > ARRIVAL_MATCH_DAYS or r['amount'] != round(float(d.amount or 0), 2):
+                continue
+            named = bool(words & _name_words(r['who'], r['description']))
+            if payer and _name_words(r['who']) and not named:
+                continue
+            ranked.setdefault(d.id, []).append(((not named, days), r))
+    out, taken, unsure = {}, set(), set()
+    for rank, _day, did, _tie, r in sorted(
+            ((rank, r['date'], did, r['tie'], r) for did, rs in ranked.items()
+             for rank, r in rs), key=lambda x: x[:4]):
+        if did in out or did in unsure or r['tie'] in taken:
+            continue
+        if len({o['source'] for k, o in ranked[did]
+                if k == rank and o['tie'] not in taken}) > 1:
+            unsure.add(did)
+            continue
+        out[did] = r
+        taken.add(r['tie'])
+    return out
+
+
 def _unpaired_arrivals(user_id, start=None, end=None, limit=50):
     """Money that arrived from outside and is being counted as nothing.
 
@@ -4433,10 +4668,13 @@ def _unpaired_arrivals(user_id, start=None, end=None, limit=50):
             if d.id not in claimed]
     names = {a.account_id: a.display_name()
              for a in PlaidAccount.query.filter_by(user_id=user_id).all()}
+    likely = _suggest_matches(rows, _recorded_income(user_id)) if rows else {}
     out = []
     for d in rows[:limit]:
         r = d.to_dict()
         r['account_name'] = names.get(d.plaid_account_id)
+        # Most of these are money already entered by hand. See _suggest_matches.
+        r['match'] = _match_out(likely[d.id]) if d.id in likely else None
         out.append(r)
     return {
         'arrivals': out,
@@ -5625,6 +5863,7 @@ def _plaid_sync_item(item, client=None, backfill=False):
             if not row.category_locked:
                 row.category = cat
             row.amount = amount
+            row.full_amount = None      # the whole price again; _file_wallet_repeats re-splits it
             row.pending = bool(txn.get('pending'))
             # Which of the institution's accounts this came from. Plaid sends it on every
             # transaction; it was being discarded, so three Chase accounts pooled into one
@@ -6122,7 +6361,8 @@ def _match_receipt_to_bank(doc, uid, window_days=RECEIPT_MATCH_DAYS):
         # document matching its own copy. A hand-entered transaction is a legitimate target:
         # the receipt documents it, and attaching is better than adding a third row.
         SpendTransaction.source != 'receipt',
-        SpendTransaction.amount == amt,
+        # The receipt shows the whole price, also where the row now counts only a share.
+        db.func.coalesce(SpendTransaction.full_amount, SpendTransaction.amount) == amt,
         SpendTransaction.posted_at >= when - timedelta(days=window_days),
         SpendTransaction.posted_at <= when + timedelta(days=window_days))
 
@@ -6496,13 +6736,11 @@ def _variable_daily_burn(user_id, today=None):
     # the burn, where it is also projected as a bill -- counted twice. That errs high
     # rather than to zero, it is bounded by one bill, and the drift card surfaces exactly
     # those unmatched bills so the fix is a rename rather than a mystery.
-    bill_keys = set()
-    for b in bills:
-        for candidate in (b.payee, b.name):
-            k = recurring_detector.merchant_key(candidate)
-            if k:
-                bill_keys.add(k)
-    bill_firsts = {k.split()[0] for k in bill_keys if k.split()}
+    #
+    # Bills that pay a card are left out: "Costco Visa" is the card, and its first word
+    # would take every trip to Costco for a bill.
+    cards = _card_debt_ids(user_id)
+    named = [{'name': b.name, 'payee': b.payee} for b in bills if b.linked_debt_id not in cards]
 
     # A capital purchase is not everyday spending, and one of them destroys a mean. A
     # trailer bought for $18,750 inside the window put the measured burn at $172/day
@@ -6521,9 +6759,7 @@ def _variable_daily_burn(user_id, today=None):
             excluded += amount
             excluded_n += 1
             continue
-        k = recurring_detector.merchant_key(merchant)
-        first = k.split()[0] if k and k.split() else ''
-        if k and (k in bill_keys or (first and first in bill_firsts)):
+        if recurring_detector.bills_named(recurring_detector.merchant_key(merchant), named)[0]:
             billed += amount            # already on the calendar as a bill
             continue
         spent += amount
@@ -6655,6 +6891,11 @@ def _finance_cashflow(user_id, days=60, starting_balance=None, include_variable=
     }
 
 
+def _card_debt_ids(user_id):
+    return {i for (i,) in db.session.query(Debt.id).filter(
+        _visible(Debt, user_id), Debt.type == 'credit_card')}
+
+
 # Long enough for an annual charge to repeat at least once, which is the whole reason the
 # annual cadence is detectable at all. A shorter window silently makes yearly renewals
 # invisible — exactly the charges people forget about.
@@ -6671,16 +6912,24 @@ def _detected_recurring(user_id, today=None):
     since = today - timedelta(days=RECURRING_LOOKBACK_DAYS)
     rows = SpendTransaction.query.filter(
         _visible(SpendTransaction, user_id),
-        SpendTransaction.repeat_of_id.is_(None),    # the card's row stands for both
         SpendTransaction.posted_at >= since).all()
+    # One charge per purchase, at its whole price. For a repeat the card's row stands for
+    # both; for a split PayPal's does, because only PayPal saw what the thing costs.
+    parts = {t.repeat_of_id for t in rows if t.full_amount is not None}
+    rows = [t for t in rows if t.id not in parts
+            and (t.repeat_of_id is None or t.full_amount is not None)]
     charges = recurring_detector.detect(
-        [{'posted_at': t.posted_at, 'amount': float(t.amount or 0),
-          'merchant': t.merchant or t.description, 'category': t.category}
+        [{'posted_at': t.posted_at,
+          'amount': float((t.amount if t.full_amount is None else t.full_amount) or 0),
+          'merchant': t.merchant, 'description': t.description, 'category': t.category,
+          'months': t.spread_months}
          for t in rows], today=today)
 
     bills = RecurringBill.query.filter(_visible(RecurringBill, user_id),
                                        RecurringBill.active.is_(True)).all()
-    bill_rows = [{'id': b.id, 'name': b.name, 'payee': b.payee} for b in bills]
+    cards = _card_debt_ids(user_id)
+    bill_rows = [{'id': b.id, 'name': b.name, 'payee': b.payee,
+                  'pays_card': b.linked_debt_id in cards} for b in bills]
     recurring_detector.annotate_matches(charges, bill_rows)
 
     decided = {d.merchant_key: d for d in
@@ -7225,8 +7474,7 @@ def _household_budget(user_id, month=None, adjust=0.0, today=None):
     current = start == this_month
     elapsed = today.day / float(end.day) if current else 1.0
 
-    cards = {d.id for d in Debt.query.filter(_visible(Debt, user_id),
-                                             Debt.type == 'credit_card').all()}
+    cards = _card_debt_ids(user_id)
     # A card's own payment bill is not a cost. The plan's whole output is the card payment,
     # and the purchases behind it are counted when they are made. One-time bills have no
     # monthly share, so matching them would drop the purchase from both sides of the plan.
@@ -7234,7 +7482,8 @@ def _household_budget(user_id, month=None, adjust=0.0, today=None):
                                                    RecurringBill.active.is_(True),
                                                    RecurringBill.frequency != 'one_time').all()
              if b.linked_debt_id not in cards]
-    match = [{'name': b.name, 'payee': b.payee, 'amount': b.amount} for b in bills]
+    match = [{'name': b.name, 'payee': b.payee, 'amount': b.amount,
+              'monthly': b.monthly_amount()} for b in bills]
     bill_rows = sorted(({'name': b.name, 'monthly': b.monthly_amount(),
                          'frequency': b.frequency, 'on_card': bool(b.paid_by_debt_id)}
                         for b in bills if b.monthly_amount() > 0),

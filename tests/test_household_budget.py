@@ -47,6 +47,18 @@ BILLS = [{'name': 'Netflix', 'payee': 'Netflix', 'amount': 26.99},
          {'name': 'Electric', 'payee': 'DTE Energy', 'amount': 422.0}]
 check('the subscription is a bill', H.is_bill_charge('Netflix', 27.5, BILLS))
 check('a laptop from the same company is not', not H.is_bill_charge('Microsoft', 1299.0, BILLS))
+GOOGLE = [{'name': 'Google Fi', 'payee': 'Google Fi', 'amount': 168.0, 'monthly': 168.0},
+          {'name': 'Google One', 'payee': 'Google One', 'amount': 19.99, 'monthly': 19.99}]
+check('two bills from one company each claim their own',
+      H.is_bill_charge('Google Fi', 168.66, GOOGLE) and H.is_bill_charge('Google One', 19.99, GOOGLE))
+check('and not a charge the size of the other',
+      not H.is_bill_charge('Google One', 99.09, GOOGLE)
+      and not H.is_bill_charge('Google Fi', 19.99, GOOGLE))
+YEARLY = [{'name': 'Google One', 'payee': None, 'amount': 99.09, 'monthly': 8.26}]
+check('a yearly bill claims its monthly share', H.is_bill_charge('Google One', 8.26, YEARLY))
+check('and the whole charge, but nothing in between',
+      H.is_bill_charge('Google One', 99.09, YEARLY)
+      and not H.is_bill_charge('Google One', 30.0, YEARLY))
 ev = H.split_everyday([('Netflix', 'entertainment', 26.99, False),
                        ('Microsoft', 'personal', 1299.0, False),
                        ('Meijer', 'personal', 100.0, False),
@@ -162,6 +174,10 @@ with app.app_context():
         db.session.add(A.PlaidDeposit(
             user_id=1, external_id='p%d' % k, kind='income', income_source_id=1,
             posted_at=TODAY - timedelta(days=3 + 13 * k), amount=2000))
+    # Paid for a year, marked as covering it, and on the bill list: one cost, not two.
+    db.session.add(A.RecurringBill(user_id=1, name='Cloud plan', amount=600, frequency='annual',
+                                   category='subscriptions'))
+    buy(PREV[2], 'Cloud plan', 'subscriptions', 600, spread_months=12, spread_start=PREV[2])
     for m in PREV:
         buy(m, 'Costco', 'personal', 100)         # the same size as the Costco Visa bill
         buy(m, 'Costco', 'personal', 500)
@@ -202,7 +218,7 @@ check('the commission is shown but not spent', d['income']['irregular_monthly'] 
 print('\n--- bills ---')
 names = [r['name'] for r in d['bills']['rows']]
 check("the card's own payment is not a cost", 'Costco Visa' not in names, names)
-check('a yearly bill counts a twelfth', d['bills']['total'] == 750.0, d['bills'])
+check('a yearly bill counts a twelfth', d['bills']['total'] == 800.0, d['bills'])
 check('a one-time bill has no monthly share', 'Tires' not in names, names)
 check('the undeclared loan is counted', d['bills']['undeclared_total'] == 227.14, d['bills'])
 
@@ -231,7 +247,7 @@ check('a card with no feed is named, not silently missing',
       d['cards']['untracked'] == ['Store card'], d['cards'])
 
 print('\n--- the plan ---')
-want = round(4333.33 - 750 - 227.14 - 900, 2)
+want = round(4333.33 - 800 - 227.14 - 900, 2)
 check('left for the cards', d['left_for_cards'] == want, (d['left_for_cards'], want))
 check('interest is the cards only, not the truck',
       abs(d['card_interest'] - (5000 * .02 + 100 * .20 / 12)) < 0.011, d['card_interest'])

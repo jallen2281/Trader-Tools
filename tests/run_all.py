@@ -81,6 +81,7 @@ SUITES = [
     ('transfer_pairing', 'transfers recognised by matching both halves'),
     ('unfed_card_payment', 'a payment to a card with no bank feed is not spending'),
     ('wallet_repeats', 'a purchase PayPal and the card both report counts once'),
+    ('arrivals_reconcile', 'unnamed deposits match income already entered'),
     ('mileage', 'business mileage log, Schedule C books, per-business SE'),
     ('modal_reopen', 'a modal reopens after being dismissed by clicking off (runs under node)'),
     ('credit', 'credit utilization and score trends'),

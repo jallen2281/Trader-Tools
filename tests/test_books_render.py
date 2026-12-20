@@ -318,8 +318,31 @@ check('each arrival is listed with its date', '2026-09-17' in text, text)
 check('its description', 'Deposit from Brokerage - 5930' in text, text)
 check('the account it landed in', 'SoFi Checking 0852' in text, text)
 check('and its amount', '$2,852' in text and '$3,211' in text, text)
-check('it says what resolves it', 'Tying it to an income source resolves it' in text, text)
+check('it says what resolves it', 'Click one to match it to income you already entered' in text, text)
+check('nothing is called a match that is not one', 'Looks like' not in text, text)
 check('and it is drawn as something to act on', '#f59e0b' in html, html[-900:])
+
+print('\n--- arrivals that are income already entered by hand ---')
+entry = {'tie': 'deposit:66', 'date': '2026-10-09', 'amount': 4.5, 'description': 'Egg sales',
+         'who': 'Chris <b>', 'source': 'Farm'}
+arrivals = [{'id': 210, 'posted_at': '2026-10-09', 'description': 'Payment from Chris Smith',
+             'amount': 4.5, 'account_name': 'PayPal', 'match': entry},
+            {'id': 211, 'posted_at': '2026-09-25', 'description': 'Payment from aisle',
+             'amount': 0.01, 'account_name': 'PayPal', 'match': None}]
+html, text = render({'year': 2026, 'entities': [book('Farm', eid=1)], 'unpaired_arrivals': {
+    'count': 2, 'total': 4.51, 'truncated': False, 'arrivals': arrivals}})
+check('the likely entry is named on the row',
+      'Looks like Egg sales from Chris' in text and 'Oct 9' in text, text)
+check('whatever somebody typed is escaped', 'Chris <b>' not in html and 'Chris &lt;b' in html)
+check('cents are shown, or $4.50 and $0.01 read as $5 and $0', '$4.50' in text and '$0.01' in text, text)
+check('it can be matched in one click',
+      'matchArrivals([210])' in html and 'matchArrivals([211])' not in html)
+check('every row opens', 'openArrival(210)' in html and 'openArrival(211)' in html)
+check('one match is not "all"', 'Match all' not in text, text)
+again = {**arrivals[0], 'id': 212, 'match': {**entry, 'tie': 'event:3', 'who': None}}
+html, text = render({'year': 2026, 'entities': [book('Farm', eid=1)], 'unpaired_arrivals': {
+    'count': 3, 'total': 9.01, 'truncated': False, 'arrivals': arrivals + [again]}})
+check('two or more can be matched together', 'Match all 2' in text, text)
 
 print('\n--- no unclassified arrivals, no callout ---')
 html, text = render({'year': 2026, 'entities': [

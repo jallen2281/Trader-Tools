@@ -4,6 +4,9 @@ Netflix through PayPal on the Amex arrives twice: $26.99 from PayPal, $26.99 fro
 day later. Counting both overstated every month. The card's row counts and PayPal's is set
 aside -- narrowly, because a wrong match hides real spending, and reversibly, because the
 row it was matched to can disappear when a pending charge posts under a new id.
+
+PayPal also spends its own balance first and puts only the rest on the card, then reports
+the whole price. There the PayPal row keeps counting, for the share the balance paid.
 """
 import os
 import sys
@@ -153,7 +156,7 @@ with app.app_context():
     # Paid from the PayPal balance, or on a card that reports nothing: no second row.
     add('ms_nov', 'wallet', date(2026, 11, 9), 2.11, 'Microsoft')
     add('ebay', 'wallet', date(2026, 11, 13), 317.99, 'eBay', cat='personal')
-    # Part from the balance, part on the card. Different amounts, so not this rule's to judge.
+    # A smaller charge at the same shop, but nothing had reached PayPal to pay the rest.
     add('split', 'wallet', date(2026, 10, 10), 15.99, 'Beatport')
     add('split_card', 'amex', date(2026, 10, 11), 9.99, 'Beatport')
     add('cents', 'wallet', date(2026, 11, 25), 2.57, 'Disney+')
@@ -194,7 +197,7 @@ with app.app_context():
     for k, why, cat in (
             ('ms_nov', 'the same shop in a month the card did not charge', 'entertainment'),
             ('ebay', 'a purchase only PayPal reported', 'personal'),
-            ('split', 'a different amount on the card', 'entertainment'),
+            ('split', 'a smaller card charge the balance could not explain', 'entertainment'),
             ('cents', 'one cent apart', 'entertainment'),
             ('shop', 'the same amount at another shop', 'entertainment'),
             ('late', 'five days later', 'entertainment'),
@@ -322,6 +325,185 @@ with app.app_context():
             sync('amex', modified=[post])
             sync('paypal', modified=[pp])
             check(label + ': and later syncs leave it that way', spent() == 53.98, spent())
+
+    print('\n--- part from the PayPal balance, part on the card ---')
+
+    def arrive(when, amt, **kw):
+        db.session.add(D(**{**dict(user_id=1, external_id='plaid:in%d' % D.query.count(),
+                                   plaid_account_id='wallet', kind='transfer_in', posted_at=when,
+                                   amount=amt, description='Egg sale', source='plaid'), **kw}))
+        db.session.flush()
+
+    def share(key, paid, full, twin):
+        t = get(key)
+        return (round(float(t.amount), 2) == paid and t.full_amount is not None
+                and round(float(t.full_amount), 2) == full and t.repeat_of_id == IDS[twin]
+                and t.category == 'entertainment')
+
+    def whole(key, amt):
+        t = get(key)
+        return round(float(t.amount), 2) == amt and t.full_amount is None and counts(key)
+
+    fresh()
+    for m, d, amt in ((9, 25, .01), (9, 28, 5.00), (10, 9, 6.00), (10, 16, 4.37), (10, 22, 12.00),
+                      (11, 6, 4.50), (11, 6, 7.50), (11, 12, 4.50), (11, 13, 4.00), (11, 20, 7.50),
+                      (12, 5, 7.50), (12, 15, 4.50), (12, 17, 6.00)):
+        arrive(date(2026, m, d), amt)
+    real = (('sp10', 10, 2, 18.99, 'Spotify', 10, 3, 13.98), ('bp10', 10, 10, 15.99, 'Beatport', 10, 11, 9.99),
+            ('sp11', 11, 2, 18.99, 'Spotify', 11, 3, 2.62), ('bp11', 11, 10, 15.99, 'Beatport', 11, 11, 6.10),
+            ('sp12', 12, 2, 18.99, 'Spotify', 12, 3, 11.49), ('bp12', 12, 10, 15.99, 'Beatport', 12, 10, 10.60))
+    for k, m, d, full, shop, cm, cd, part in real:
+        add(k, 'wallet', date(2026, m, d), full, shop, 'Payment to ' + shop)
+        add(k + '_card', 'amex', date(2026, cm, cd), part, shop, shop.upper())
+    add('nf', 'wallet', date(2026, 12, 11), 26.99, 'Netflix')
+    add('nf_card', 'amex', date(2026, 12, 12), 26.99, 'Netflix')
+    add('ms', 'wallet', date(2026, 12, 9), 2.11, 'Microsoft')             # all from the balance
+    add('ug', 'wallet', date(2026, 11, 20), 19.99, 'Ultimate Guitar')
+    add('ug_card', 'amex', date(2026, 11, 22), 11.49, 'Ultimate', 'ULTIMATEGTR')
+    db.session.commit()
+    check('six splits and one repeat found', run() == 7)
+    for k, _m, _d, full, shop, _cm, _cd, part in real:
+        check('%s counts only what the balance paid' % k, share(k, round(full - part, 2), full, k + '_card'),
+              (get(k).amount, get(k).full_amount))
+        check('%s: the card row is untouched' % k, whole(k + '_card', part))
+    check('the repeat beside them is still a repeat', aside('nf', 'nf_card') and get('nf').full_amount is None
+          and float(get('nf').amount) == 26.99)
+    check('a purchase paid wholly from the balance counts whole', whole('ms', 2.11))
+    check('a shop the card spells differently is not guessed at', whole('ug', 19.99))
+    get('ug').repeat_of_id = IDS['ug_card']
+    db.session.commit()
+    check('but linked by hand it is split', run() == 0 and share('ug', 8.50, 19.99, 'ug_card'), get('ug').amount)
+    snap = {t.id: (float(t.amount), t.full_amount, t.category, t.repeat_of_id) for t in S.query.all()}
+    check('running again changes nothing, hand-made link included', run() == 0 and run(since=date(2026, 12, 1)) == 0
+          and snap == {t.id: (float(t.amount), t.full_amount, t.category, t.repeat_of_id) for t in S.query.all()})
+
+    print('\n--- what must not be taken for a split ---')
+    fresh()
+    arrive(date(2026, 9, 1), 24.00)
+    add('big', 'wallet', date(2026, 9, 2), 317.99, 'eBay')
+    add('big_card', 'amex', date(2026, 9, 3), 25.00, 'eBay')
+    db.session.commit()
+    check('a separate small order: the balance never held the rest', run() == 0 and whole('big', 317.99))
+    fresh()
+    arrive(date(2026, 9, 1), 24.00)
+    add('a', 'wallet', date(2026, 9, 2), 30.00, 'Steam')
+    add('a_card', 'amex', date(2026, 9, 2), 10.00, 'Steam')               # uses 20 of the 24
+    add('b', 'wallet', date(2026, 9, 20), 30.00, 'Steam')
+    add('b_card', 'amex', date(2026, 9, 20), 27.00, 'Steam')              # would need 3 more
+    add('two', 'wallet', date(2026, 10, 1), 30.00, 'Hulu')
+    add('two_a', 'amex', date(2026, 10, 1), 28.00, 'Hulu')
+    add('two_b', 'amex', date(2026, 10, 2), 29.00, 'Hulu')
+    add('late', 'wallet', date(2026, 10, 5), 30.00, 'Etsy')
+    add('late_card', 'amex', date(2026, 10, 8), 28.00, 'Etsy')
+    add('early', 'wallet', date(2026, 10, 12), 30.00, 'Etsy')
+    add('early_card', 'amex', date(2026, 10, 11), 29.00, 'Etsy')
+    add('more', 'wallet', date(2026, 10, 15), 30.00, 'Starlink')
+    add('more_card', 'amex', date(2026, 10, 16), 140.00, 'Starlink')
+    add('other', 'wallet', date(2026, 10, 25), 317.99, 'eBay')
+    add('other_card', 'amex', date(2026, 10, 25), 25.00, 'eBay')
+    add('chosen', 'wallet', date(2026, 10, 20), 30.00, 'Hulu', category_locked=True)
+    add('chosen_card', 'amex', date(2026, 10, 20), 29.50, 'Hulu')
+    arrive(date(2026, 9, 25), 5.00)
+    arrive(date(2026, 9, 25), 500.00, plaid_account_id='chk')
+    arrive(date(2026, 9, 25), 500.00, user_id=2)
+    db.session.commit()
+    run()
+    check('the first split is real', share('a', 20.00, 30.00, 'a_card'))
+    check('money the last split already spent cannot pay for another', whole('b', 30.00), get('b').amount)
+    check('nor can money that reached another account, or another person', whole('other', 317.99), get('other').amount)
+    for k, why in (('two', 'two charges it could be'), ('late', 'three days later'), ('early', 'a charge from before it'),
+                   ('more', 'a bigger charge'), ('chosen', 'a row somebody filed')):
+        check('counted whole: ' + why, round(float(get(k).amount), 2) == 30.00 and get(k).repeat_of_id is None)
+
+    print('\n--- what else reads a split ---')
+    fresh()
+    for m in range(6, 12):
+        arrive(date(2026, m, 1), 4.00 + m / 4)
+        add('w%d' % m, 'wallet', date(2026, m, 2), 18.99, 'Spotify')
+        add('c%d' % m, 'amex', date(2026, m, 3), round(14.99 - m / 4, 2), 'Spotify')
+    db.session.commit()
+    run()
+    ch = A._detected_recurring(1, today=date(2026, 11, 20))['charges']
+    check('one monthly charge at the whole price', len(ch) == 1 and ch[0]['cadence'] == 'monthly'
+          and abs(ch[0]['monthly_equivalent'] - 18.99) < 1, ch)
+    total = round(sum(a for _t, a, _m in A._spend_rows(1, date(2026, 6, 1), date(2026, 11, 30))), 2)
+    check('spending comes to the price paid, six times', total == round(18.99 * 6, 2), total)
+    doc = A.TaxDocument(user_id=1, filename='r.pdf', amount=18.99, purchase_date=date(2026, 11, 2))
+    hit, why = A._match_receipt_to_bank(doc, 1)
+    check('a receipt for the whole price still finds it', hit is not None and hit.id == IDS['w11'], why)
+
+    print('\n--- splits through the syncs ---')
+
+    def eggs(amt):
+        arrive(day - timedelta(days=1), amt)
+        db.session.commit()
+
+    def state():
+        t = row('p1')
+        return round(float(t.amount), 2), t.full_amount, t.repeat_of_id
+
+    rest = txn('k1', 'amex', 20.99, 'Netflix', day + timedelta(days=1))
+    for label, order in (('PayPal first', ('paypal', 'amex')), ('card first', ('amex', 'paypal'))):
+        fresh()
+        eggs(6.00)
+        for which in order:
+            sync(which, added=[pp if which == 'paypal' else rest])
+        check(label + ': the two add up to the price', spent() == 26.99
+              and state() == (6.00, 26.99, row('k1').id), (spent(), state()))
+    sync('paypal', modified=[pp])
+    check('PayPal re-sending the whole price does not count it twice', spent() == 26.99
+          and state() == (6.00, 26.99, row('k1').id), (spent(), state()))
+    sync('paypal', modified=[{**pp, 'amount': 28.99}])
+    check('PayPal correcting the price moves the share with it', spent() == 28.99
+          and state() == (8.00, 28.99, row('k1').id), (spent(), state()))
+    sync('paypal', modified=[pp])
+    sync('amex', removed=[{'transaction_id': 'k1'}])
+    check('if the card drops its part, the whole price counts again', spent() == 26.99
+          and state() == (26.99, None, None), (spent(), state()))
+    fresh()
+    eggs(6.00)
+    sync('paypal', added=[pp])
+    before = row('p1').category
+    sync('amex', added=[wait])
+    check('held at the whole price while pending: a repeat', row('p1').category == 'transfer')
+    sync('amex', added=[rest], removed=[{'transaction_id': 'k0'}])
+    check('then posted for less: a split, back in its own category', spent() == 26.99
+          and state() == (6.00, 26.99, row('k1').id) and row('p1').category == before, (spent(), state()))
+    sync('amex', modified=[post])
+    check('and the other way round', spent() == 26.99 and row('p1').category == 'transfer'
+          and state() == (26.99, None, row('k1').id), (spent(), state()))
+
+    with app.test_client() as c:
+        def signed_in():
+            fresh()
+            g.pop('_login_user', None)
+            with c.session_transaction() as s:
+                s['_user_id'] = '1'
+                s['_fresh'] = True
+            eggs(6.00)
+            sync('amex', added=[rest])
+            sync('paypal', added=[pp])
+
+        def put(**body):
+            r = c.put('/api/finance/transactions/%d' % row('p1').id, json=body)
+            db.session.expire_all()
+            return r.status_code
+
+        signed_in()
+        # The edit form always sends the amount and the category back, changed or not.
+        ok = put(amount=6.00, category='personal') == 200
+        sync('paypal', modified=[pp])
+        check('refiling a split keeps it split, now and after a sync', ok and spent() == 26.99
+              and state() == (6.00, 26.99, row('k1').id) and row('p1').category == 'personal', (spent(), state()))
+        r = c.post('/api/finance/transactions/bulk', json={'spend_ids': [row('p1').id], 'category': 'food'})
+        db.session.expire_all()
+        check('so does filing it in bulk', r.status_code == 200 and state() == (6.00, 26.99, row('k1').id))
+        signed_in()
+        ok = put(amount=26.99, category='entertainment') == 200
+        sync('paypal', modified=[pp])
+        sync('amex', modified=[rest])
+        check('typing the whole price back in undoes it for good', ok and state() == (26.99, None, None)
+              and spent() == 47.98, (spent(), state()))
 
     fresh(wallet=False)
     add('x', 'ppmc', date(2026, 10, 1), 5.00, 'Steam')

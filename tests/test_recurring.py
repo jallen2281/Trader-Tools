@@ -125,6 +125,86 @@ far = series('DOMAINCO', 22.0, date(2022, 2, 1), 4, 365)
 check('an annual charge months away is not nagged about',
       'renewal_due' not in {x['kind'] for x in R.findings(R.detect(far, today=TODAY), [])})
 
+print('\n--- one company, two services ---')
+FI = {'id': 30, 'name': 'Google Fi', 'payee': 'Google Fi'}
+ONE = {'id': 23, 'name': 'Google One', 'payee': 'Google One'}
+google = R.detect(series('Google Fi', 168.24, date(2026, 4, 1), 5, 30)
+                  + series('Google One', 19.99, date(2026, 4, 10), 5, 30)
+                  + series('Google Play', 4.99, date(2026, 4, 20), 5, 30), today=TODAY)
+for order in ([FI, ONE], [ONE, FI]):
+    R.annotate_matches(google, order)
+    got = {c['merchant_key']: c['matched_bill_id'] for c in google}
+    check('each goes to its own bill, whichever is listed first',
+          got['GOOGLE FI'] == 30 and got['GOOGLE ONE'] == 23, got)
+    check('a third one is not given to either', got['GOOGLE PLAY'] is None, got)
+
+
+def named(merchant, *bills, category='debt'):
+    return (R.bill_matches({'merchant_key': R.merchant_key(merchant), 'category': category},
+                           list(bills)) or {}).get('id')
+
+
+check('a first word still finds the only bill it could be',
+      named('WATERCRESS FIN', {'id': 8, 'name': 'Roof Loan', 'payee': 'Watercress'}, FI, ONE) == 8)
+check('the whole name beats a first word listed earlier',
+      named('Progressive Auto', {'id': 1, 'name': 'Home', 'payee': 'Progressive Homesite'},
+            {'id': 2, 'name': 'Progressive Auto'}) == 2)
+
+print('\n--- a card is not the store it is named after ---')
+VISA = {'id': 6, 'name': 'Costco Visa', 'payee': 'Citi', 'pays_card': True}
+check('shopping at Costco is not the Costco Visa payment',
+      named('Costco', VISA, category='personal') is None)
+check('a payment to it still is', named('CITI AUTOPAY', VISA, category='transfer') == 6)
+
+print('\n--- fuel and shopping at one store are two things ---')
+check('the description says which', R.at_the_pump('Costco', 'COSTCO GAS #442'))
+check('shopping there is not fuel', not R.at_the_pump('Costco', 'COSTCO WHSE #442'))
+check('a fuel company is not a store with a pump',
+      not R.at_the_pump('Lansing Ice and Fuel', 'LANSING ICE AND FUEL GAS DELIVERY'))
+check('nor is a word that only starts the same', not R.at_the_pump('Costco', 'COSTCO GASKETS'))
+check('a missing merchant or description is handled',
+      not R.at_the_pump(None, 'SHELL GAS') and not R.at_the_pump('Costco', None))
+fuel = [{'posted_at': date(2026, 4, 1) + timedelta(days=7 * i), 'amount': 50.0,
+         'merchant': 'Sams Club', 'description': 'SAMS CLUB GAS', 'category': 'transportation'}
+        for i in range(20)]
+food = [{'posted_at': date(2026, 4, 3) + timedelta(days=7 * i), 'amount': 20.0,
+         'merchant': 'Sams Club', 'description': 'SAMS CLUB #81', 'category': 'food'}
+        for i in range(20)]
+both = {c['merchant_key']: c for c in R.detect(fuel + food, today=TODAY)}
+check('each is measured on its own', set(both) == {'SAMS CLUB', 'SAMS CLUB GAS'}
+      and both['SAMS CLUB']['typical_amount'] == 20.0
+      and both['SAMS CLUB GAS']['typical_amount'] == 50.0, both)
+check('and the fuel says so', both.get('SAMS CLUB GAS', {}).get('label') == 'Sams Club gas', both)
+
+print('\n--- weekly trips are not a subscription, however regular ---')
+tanks = [83.10, 95.59, 96.80, 92.71, 110.02, 104.37, 85.89, 93.01, 94.64, 101.17, 79.70, 79.07]
+trips = series('Costco Gas', lambda i: tanks[i], date(2026, 6, 10), 12, 8, 'transportation')
+check('fill-ups a few dollars apart are trips', R.detect(trips, today=TODAY) == [],
+      R.detect(trips, today=TODAY))
+lessons = series('Piano Lessons', lambda i: 40.0 if i % 4 else 45.0, date(2026, 6, 10), 12, 7)
+check('a weekly charge that is usually the same figure still counts',
+      [c['cadence'] for c in R.detect(lessons, today=TODAY)] == ['weekly'])
+power = series('City Power', lambda i: 100.0 + i * 3.17, date(2026, 2, 1), 7, 30, 'utilities')
+check('a monthly bill may change every time',
+      [c['cadence'] for c in R.detect(power, today=TODAY)] == ['monthly'])
+
+print('\n--- switching to a yearly plan is not a price rise ---')
+plan = series('Google One', 19.99, date(2026, 4, 10), 5, 30) + [
+    {'posted_at': date(2026, 8, 24), 'amount': 99.09, 'merchant': 'Google One',
+     'category': 'other', 'months': 12}]
+[y] = R.detect(plan, today=TODAY)
+check('it is read as yearly', (y['cadence'], y['typical_amount']) == ('annual', 99.09), y)
+check('costing less a year than before', not y['price_increased'] and y['price_change'] < 0, y)
+check('next expected a year on', y['next_expected'] == '2027-08-24', y['next_expected'])
+[late] = R.detect(plan, today=date(2027, 6, 1))
+check('and not called stopped in the meantime', late['status'] == 'active', late['status'])
+dear = plan[:-1] + [dict(plan[-1], amount=400.0)]
+check('a yearly plan that costs more than the months did is',
+      R.detect(dear, today=TODAY)[0]['price_increased'] is True)
+unmarked = plan[:-1] + [dict(plan[-1], months=None)]
+check('an unexplained jump is still reported',
+      R.detect(unmarked, today=TODAY)[0]['price_increased'] is True)
+
 print('\n--- ordering puts the expensive problems first ---')
 mixed = (series('BIGSVC', 99.0, date(2026, 3, 1), 6, 30)
          + series('TINYSVC', 2.0, date(2026, 3, 2), 6, 30))
